@@ -1879,7 +1879,7 @@
 		 * user-accessible-max-nits on a J616c), as the J616s gets without
 		 * the property. 500 kept the panel below macOS's range.
 		 */
-		apple,max-brightness = <600>;
+		apple,max-brightness = <1000>;
 		status = "disabled";
 	};
 };
