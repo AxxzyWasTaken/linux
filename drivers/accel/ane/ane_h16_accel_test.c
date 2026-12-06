@@ -166,7 +166,7 @@ static void ane_h16_accel_fops_test(struct kunit *test)
 	/* No GEM offset manager: surfaces map through the driver's own mmap. */
 	KUNIT_EXPECT_TRUE(test, ane_h16_fops.mmap == ane_h16_mmap);
 	KUNIT_EXPECT_FALSE(test, ane_h16_drm_driver.driver_features & DRIVER_GEM);
-	KUNIT_EXPECT_EQ(test, ane_h16_drm_driver.minor, 2);
+	KUNIT_EXPECT_EQ(test, ane_h16_drm_driver.minor, 3);
 }
 
 static void ane_h16_accel_open_test(struct kunit *test)
@@ -613,13 +613,13 @@ static void ane_h16_exec_pad_tail_test(struct kunit *test)
 		ane_h16_test_submit.submits = 0;
 
 		ane_h16_test_dirty_tail(n, in_cpu, socs[i]);
-		KUNIT_EXPECT_EQ(test, ane_h16_exec_in_place(&n->a, &n->f, 2, false), -EINVAL);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_in_place(&n->a, &n->f, 2, 0, false), -EINVAL);
 		KUNIT_EXPECT_EQ(test, ane_h16_test_submit.submits, 1U);
 		KUNIT_EXPECT_FALSE(test, memchr_inv(ane_h16_test_submit.seen, h14 ? 0 : 0xa5, 128));
 		KUNIT_EXPECT_FALSE(test, memchr_inv(in_cpu, 0xa5, span));
 
 		ane_h16_test_dirty_tail(n, in_cpu, socs[i]);
-		KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_run(&n->a, &n->p), -EINVAL);
+		KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_run(&n->a, &n->p, 0), -EINVAL);
 		KUNIT_EXPECT_EQ(test, ane_h16_test_submit.submits, 2U);
 		KUNIT_EXPECT_FALSE(test, memchr_inv(ane_h16_test_submit.seen, h14 ? 0 : 0xa5, 128));
 		KUNIT_EXPECT_FALSE(test, memchr_inv(in_cpu, 0xa5, span));
@@ -635,10 +635,13 @@ static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 	void *in_cpu, *out_cpu;
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
-	/* Nonzero pad and unknown flags fail before touching session state. */
-	args.pad = 1;
+	/* Nonzero reserved, out-of-range bank and unknown flags fail before session state. */
+	args.reserved[0] = 1;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
-	args.pad = 0;
+	args.reserved[0] = 0;
+	args.bank_idx = DRM_ANE_H16_MAX_BANKS;
+	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	args.bank_idx = 0;
 	args.flags = ~0u;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.flags = 0;
@@ -650,6 +653,10 @@ static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 
 	ane_h16_test_init_surfaces(test, n, &in_cpu, &out_cpu);
+	/* Out-of-range bank index for this 1-bank program. */
+	args.bank_idx = 1;
+	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	args.bank_idx = 0;
 	/* Out-of-range surface index for this 2-surface program. */
 	args.index = 2;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
@@ -692,7 +699,7 @@ static void ane_h16_dmabuf_sgt_lifetime_test(struct kunit *test)
 	memset(out_cpu, 0xa5, 2 * PAGE_SIZE);
 
 	/* Input surface exports read-write; its sg_table pages match vmalloc_to_page(). */
-	in_buf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0,
+	in_buf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 0,
 					       DRM_CLOEXEC | DRM_RDWR);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, in_buf);
 	KUNIT_EXPECT_EQ(test, in_buf->size, (size_t)(3 * PAGE_SIZE));
@@ -726,7 +733,7 @@ static void ane_h16_dmabuf_sgt_lifetime_test(struct kunit *test)
 	dma_buf_vunmap_unlocked(in_buf, &map);
 
 	/* Input surface exported without DRM_RDWR stays read-only for mmap and vmap. */
-	ro_in_buf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, DRM_CLOEXEC);
+	ro_in_buf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 0, DRM_CLOEXEC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ro_in_buf);
 	KUNIT_EXPECT_TRUE(test, (ro_in_buf->file->f_flags & O_ACCMODE) == O_RDONLY);
 	vm_flags_init(&fake_vma, VM_READ | VM_WRITE);
@@ -738,7 +745,7 @@ static void ane_h16_dmabuf_sgt_lifetime_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refcount_read(&e_in->ref), 2U);
 
 	/* Output surface exports read-only and rejects writable mmap. */
-	out_buf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 1, DRM_CLOEXEC);
+	out_buf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 1, DRM_CLOEXEC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, out_buf);
 	KUNIT_EXPECT_EQ(test, out_buf->size, (size_t)(2 * PAGE_SIZE));
 	KUNIT_EXPECT_TRUE(test, (out_buf->file->f_flags & O_ACCMODE) == O_RDONLY);
@@ -833,7 +840,8 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 
 	/* 1. in_fence error propagates directly to out_fence once signaled. */
 	in1 = ane_h16_test_fence_create(test, in_ctx, 1);
-	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, in1, &out1, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in1, &out1, NULL),
+			0);
 	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out1));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(n->f.sync_inflight), 1U);
 
@@ -851,7 +859,8 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 	n->s.quarantined = true;
 	in2 = ane_h16_test_fence_create(test, in_ctx, 2);
 	dma_fence_signal(in2);
-	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, in2, &out2, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in2, &out2, NULL),
+			0);
 	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out2, false, HZ * 2), 0L);
 	KUNIT_EXPECT_TRUE(test, dma_fence_is_signaled(out2));
 	KUNIT_EXPECT_EQ(test, out2->error, -EIO);
@@ -863,7 +872,8 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 
 	/* 2b. Intervening sleep/park fails worker with -ECANCELED without waking in fence context. */
 	in2 = ane_h16_test_fence_create(test, in_ctx, 5);
-	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, in2, &out2, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in2, &out2, NULL),
+			0);
 	n->s.asleep = true;
 	n->s.parked = true;
 	dma_fence_signal(in2);
@@ -880,8 +890,10 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 	/* 3. Closing file cancels unsignaled in_fence waiters with -ECANCELED. */
 	in3 = ane_h16_test_fence_create(test, in_ctx, 3);
 	in4 = ane_h16_test_fence_create(test, in_ctx, 4);
-	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, in3, &out3, NULL), 0);
-	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, in4, &out4, NULL), 0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in3, &out3, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, in4, &out4, NULL),
+			0);
 	/* Independent jobs must use distinct fence contexts so SYNC_IOC_MERGE preserves both. */
 	KUNIT_EXPECT_NE(test, out3->context, out4->context);
 	KUNIT_EXPECT_FALSE(test, dma_fence_is_signaled(out3));
@@ -896,7 +908,8 @@ static void ane_h16_exec_sync_fence_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, out4->error, -ECANCELED);
 
 	/* New submissions after close are refused. */
-	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, NULL, &out1, NULL),
+	KUNIT_EXPECT_EQ(test,
+			ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, NULL, &out1, NULL),
 			-EINVAL);
 
 	/* Signaling the abandoned input fences afterwards is a clean no-op. */
@@ -972,7 +985,7 @@ static int ane_h16_test_submit_thread(void *data)
 {
 	struct ane_h16_test_submitter *t = data;
 
-	t->ret = ane_h16_exec_sync_submit(&t->n->a, &t->n->f, 2, true, NULL, &t->out, NULL);
+	t->ret = ane_h16_exec_sync_submit(&t->n->a, &t->n->f, 2, 0, true, NULL, &t->out, NULL);
 	complete(&t->done);
 	return 0;
 }
@@ -1016,15 +1029,15 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	n->s.parked = true;
 
 	/* Mismatched count: refused before entry, blocking or not. */
-	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, false, NULL, &out, NULL),
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, 0, false, NULL, &out, NULL),
 			-EINVAL);
 	ane_h16_test_drop(n, &out, NULL);
-	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, true, NULL, &out, NULL),
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 1, 0, true, NULL, &out, NULL),
 			-EINVAL);
 	ane_h16_test_drop(n, &out, NULL);
 	/* No program: likewise. */
 	n->f.program = NULL;
-	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, NULL, &out, NULL),
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, NULL, &out, NULL),
 			-EINVAL);
 	ane_h16_test_drop(n, &out, NULL);
 	n->f.program = &n->p;
@@ -1035,7 +1048,7 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	n->s.parked = true;
 
 	/* Valid O_NONBLOCK request: -EAGAIN, no fence or sync_file, nothing in flight. */
-	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, true, NULL, &out, &sf),
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, true, NULL, &out, &sf),
 			-EAGAIN);
 	KUNIT_EXPECT_NULL(test, out);
 	KUNIT_EXPECT_NULL(test, sf);
@@ -1079,7 +1092,7 @@ static void ane_h16_exec_sync_parked_nonblock_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, rwsem_is_locked(&n->f.sync_rwsem));
 
 	/* Once awake, the retry is admitted and reaches the worker. */
-	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, true, NULL, &out, NULL),
+	KUNIT_ASSERT_EQ(test, ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, true, NULL, &out, NULL),
 			0);
 	KUNIT_ASSERT_NOT_NULL(test, out);
 	KUNIT_EXPECT_GT(test, dma_fence_wait_timeout(out, false, HZ * 2), 0L);
@@ -1539,7 +1552,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 
 	/* 3. EXPORT_DMABUF wakes once, exports while unparked, then releases ref. */
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
-	dmabuf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0,
+	dmabuf = ane_h16_dmabuf_export_surface(&n->a, &n->f, false, 0, 0,
 					       DRM_CLOEXEC | DRM_RDWR);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dmabuf);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 3);
@@ -1559,7 +1572,7 @@ static void ane_h16_wake_rpm_handoff_test(struct kunit *test)
 	n->s.quarantined = true;
 	KUNIT_ASSERT_TRUE(test, READ_ONCE(n->s.parked));
 	KUNIT_EXPECT_EQ(test,
-			ane_h16_exec_sync_submit(&n->a, &n->f, 2, false, NULL,
+			ane_h16_exec_sync_submit(&n->a, &n->f, 2, 0, false, NULL,
 						 &out, NULL),
 			0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&w->wakes), 4);
