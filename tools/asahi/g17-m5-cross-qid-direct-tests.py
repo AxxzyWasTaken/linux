@@ -57,9 +57,10 @@ def ordered_ok(source, *parts):
 def build_c_harness(mutation=None):
     c_src = (G17 / 'sync_input.c').read_text()
     collect_leaf = item(c_src, 'static int collect_leaf(')
+    has_children = item(c_src, 'static bool has_children(')
     collect_fences = item(c_src, 'static int collect_fences(')
     if mutation == 'always-walk-fence':
-        condition = 'dma_fence_is_container(head) || asahi_g17_is_scope(head)'
+        condition = 'dma_fence_is_container(head) || has_children(head)'
         collect_fences = collect_fences.replace(condition, condition + ' || true', 1)
     if mutation == 'no-chain-dedup':
         collect_leaf = collect_leaf.replace(
@@ -132,6 +133,14 @@ static bool asahi_g17_is_scope(struct dma_fence *f)
 {{
 	return f->scope;
 }}
+
+static bool asahi_g17_is_barrier(struct dma_fence *f)
+{{
+	(void)f;
+	return false;
+}}
+
+{has_children}
 
 static int collect_container_fences(struct dma_fence *head,
 				    struct asahi_g17_fence_leaf *out, size_t capacity,

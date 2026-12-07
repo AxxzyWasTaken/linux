@@ -142,7 +142,7 @@ def build(mutation=None):
             '|| self.primary.state.shared.compute_demand.load(Ordering::Acquire) == 0',
             'if !deferred.vacated_room() {', 'if let Some(spare) = queue.drop_spare() {',
             'deferred.defer_vacated(spare);'),
-        'only the give-back helpers keep storage': runtime.count('require_fresh_backing()') == 2
+        'only the give-back helpers keep storage': runtime.count('require_fresh_backing()') == 3
             and queue.count('self.keep_backing = true;') == 1,
     }
     checks = '\n'.join(f'    assert!({str(ok).lower()}, "structure: {name}");' for name, ok in structure.items())
