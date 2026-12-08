@@ -556,6 +556,7 @@ impl super::super::Backend {
                 resources.config.descriptor_flags,
                 self.shared.variant,
                 self.shared.m5_board,
+                self.shared.chip_id == crate::hw::t6041::CHIP_ID,
             )
         })();
         let (mut built, error) = match built {

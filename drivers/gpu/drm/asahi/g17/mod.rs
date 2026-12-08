@@ -1416,6 +1416,7 @@ struct Shared {
     /// Shutdown removes this owning backedge after joining device work.
     #[pin]
     drm: Mutex<Option<AsahiDevRef>>,
+    chip_id: u32,
     clusters: u32,
     active_cores: u32,
     variant: &'static fw::Variant,
@@ -2364,6 +2365,7 @@ impl Gpu {
             pin_init!(Shared {
                 drm <- new_mutex!(Some(dev.into()), "g17::Shared::drm"),
                 dev: dev.as_ref().as_ref().into(),
+                chip_id: cfg.chip_id,
                 clusters: id.num_clusters,
                 active_cores,
                 variant,
