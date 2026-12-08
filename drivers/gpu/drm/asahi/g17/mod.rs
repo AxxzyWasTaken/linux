@@ -2282,6 +2282,11 @@ impl Gpu {
             fw::m5::pool::select_render_pool(board);
             thermal::select_board(board);
             pairs::select_board(board);
+        } else if cfg.chip_id == crate::hw::t6041::CHIP_ID
+            && variant.v26b123
+            && id.num_clusters >= 4
+        {
+            pairs::select_clusters(id.num_clusters);
         }
 
         let geometry = mmu::UatGeometry {
