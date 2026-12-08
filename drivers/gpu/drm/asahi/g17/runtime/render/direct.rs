@@ -10,7 +10,7 @@
 //! and the doorbell. While the pair is lent, the event worker skips it, so no
 //! retirement can complete its commands or their free-list references.
 
-use super::super::{Backend, PublicationBatch};
+use super::super::{Backend, DoorbellAction, PublicationBatch};
 use super::observe::FastRenderOutcome;
 use crate::g17::{
     job::Packet,
@@ -56,6 +56,7 @@ struct DirectHost<'a> {
     target: DirectTarget,
     generation: u64,
     activation: Option<(u16, u64)>,
+    doorbell: DoorbellAction,
 }
 
 impl crate::g17::queue::render::Host for DirectHost<'_> {
@@ -213,7 +214,15 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
         // Outer ring producers, credits, and hazard order are committed; drop the render
         // publication lock before mailbox I/O as well.
         self.render = None;
-        self.port.notify(super::render_doorbell_message(m5, priority))
+        let message = super::render_doorbell_message(m5, priority);
+        if self.doorbell.defer(message) {
+            return Ok(());
+        }
+        let result = self.port.notify(super::render_doorbell_message(m5, priority));
+        if result.is_ok() {
+            self.doorbell.note_rung(message);
+        }
+        result
     }
     fn finish_host_only_pair(&mut self) -> Result {
         let DirectTarget::M5(_) = &self.target else {
@@ -485,6 +494,13 @@ impl Backend {
             return None;
         }
         let lease = self.shared.preparations.try_enter().ok()?;
+        let mut defer_lease = if deferred.can_defer_doorbell() && !deferred.has_pending_doorbell() {
+            self.shared.preparations.try_enter().ok()
+        } else {
+            None
+        };
+        let can_defer = deferred.can_defer_doorbell()
+            && (deferred.has_pending_doorbell() || defer_lease.is_some());
         let port = self.shared.port(&lease)?;
         if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
             return None;
@@ -524,6 +540,7 @@ impl Backend {
         };
         let mut activation = None;
         let mut recovery_started = false;
+        let mut doorbell = DoorbellAction::new(can_defer);
         let result = (|| {
             let pair = loan.pair.as_mut().ok_or(EIO)?;
             let alloc = Allocator {
@@ -596,6 +613,7 @@ impl Backend {
                 target,
                 generation,
                 activation: None,
+                doorbell,
             };
             let result = pair.publish(
                 packet.clone(),
@@ -605,6 +623,7 @@ impl Backend {
                 &mut |event| deferred.push(event),
             );
             activation = host.activation;
+            doorbell = host.doorbell;
             drop(host);
             if packet.is_published() {
                 if let (Some(sources), Some((_, _, _, _, render_mask, waited_mask))) =
@@ -702,20 +721,79 @@ impl Backend {
         };
         self.shared.note_changed();
         drop(direct);
+        let mut doorbell_err = None;
+        if let Some(doorbells) = deferred.doorbells_mut() {
+            if let Some(message) = doorbell.deferred {
+                if recovery_started || returned.is_err() || result.is_err() {
+                    drop(defer_lease.take());
+                    let _ = self.flush_inline_doorbell_inner(doorbells);
+                    if !recovery_started
+                        && !self.shared.crashed.load(Ordering::Acquire)
+                        && port.generation() == generation
+                        && port.recovery_state().ok() == Some(0)
+                    {
+                        let res = port.notify(message);
+                        if res.is_err() {
+                            self.shared.lose_device_quietly();
+                            doorbell_err = res.err();
+                        }
+                    }
+                } else if doorbells.matches(crate::g17::job::Engine::Render, message, generation) {
+                    drop(defer_lease.take());
+                } else if let Some(hold) = defer_lease.take() {
+                    if let Err(error) = self.record_deferred_doorbell(
+                        doorbells,
+                        crate::g17::job::Engine::Render,
+                        message,
+                        generation,
+                        hold,
+                    ) {
+                        doorbell_err = Some(error);
+                    }
+                } else {
+                    let _ = self.flush_inline_doorbell_inner(doorbells);
+                    let res = port.notify(message);
+                    if res.is_err() {
+                        self.shared.lose_device_quietly();
+                        doorbell_err = res.err();
+                    }
+                }
+            } else if let Some(message) = doorbell.rung {
+                drop(defer_lease.take());
+                if let Err(error) = self.note_inline_doorbell_rung(
+                    doorbells,
+                    crate::g17::job::Engine::Render,
+                    message,
+                    generation,
+                ) {
+                    doorbell_err = Some(error);
+                }
+            } else if recovery_started {
+                drop(defer_lease.take());
+                let _ = self.flush_inline_doorbell_inner(doorbells);
+            }
+        }
+        drop(defer_lease);
         drop(lease);
         if recovery_started {
             self.shared.queue_events();
         }
         if let Err(error) = returned {
             self.shared.lose_device_quietly();
+            deferred.mark_direct_handled();
             return Some(Err(error));
         }
-        match result {
-            Err(error) if (error == EAGAIN || error == EBUSY) && !packet.is_published() => None,
-            result => {
+        match (result, doorbell_err) {
+            (Ok(()), Some(error)) => {
+                deferred.mark_direct_handled();
+                Some(Err(error))
+            }
+            (Err(error), _) if (error == EAGAIN || error == EBUSY) && !packet.is_published() => None,
+            (result, _) => {
                 if result.is_ok() {
                     self.direct_slot.store(u32::from(slot), Ordering::Relaxed);
                 }
+                deferred.mark_direct_handled();
                 Some(result)
             }
         }

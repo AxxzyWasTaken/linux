@@ -497,9 +497,67 @@ pub(crate) trait Backend: Send + Sync {
     fn renews_shared(&self) -> bool { true }
     /// The watchdog stopped renewing `packet`: it is failed as timed out next, if it is published.
     fn gave_up(&self, _packet: &Arc<Packet>, _why: &super::timeout::GaveUp) {}
+    /// Per-submit inline doorbell coalescing state.
+    type InlineDoorbell;
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell;
     /// Return true only after taking publication ownership and recording its result.
-    fn try_early(&self, packet: &Arc<Packet>) -> bool;
+    /// When `defer_doorbell` is true, an inline direct publication may defer its
+    /// work doorbell into `doorbells` to coalesce with a following same-engine run.
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool;
+    /// Flush any deferred inline work doorbell recorded in `doorbells`.
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result;
     fn count_backlog(&self, packet: &Packet);
+}
+
+/// RAII guard that guarantees any deferred inline work doorbell is rung on
+/// every exit path (engine switch, non-inline command, early error, or loop end).
+pub(crate) struct InlineDoorbellGuard<'a, B: Backend> {
+    backend: &'a B,
+    state: B::InlineDoorbell,
+    error: Option<Error>,
+}
+
+impl<'a, B: Backend> InlineDoorbellGuard<'a, B> {
+    pub(crate) fn new(backend: &'a B) -> Self {
+        Self {
+            backend,
+            state: backend.begin_inline_doorbells(),
+            error: None,
+        }
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut B::InlineDoorbell {
+        &mut self.state
+    }
+
+    /// Flushes any pending doorbell immediately, latching the first error for [`Self::flush`].
+    pub(crate) fn flush_now(&mut self) {
+        if let Err(error) = self.backend.flush_inline_doorbell(&mut self.state) {
+            if self.error.is_none() {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// Flushes any pending doorbell and returns any latched flush error.
+    pub(crate) fn flush(&mut self) -> Result {
+        self.flush_now();
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl<B: Backend> Drop for InlineDoorbellGuard<'_, B> {
+    fn drop(&mut self) {
+        self.flush_now();
+    }
 }
 
 struct Job<B: Backend> {
@@ -780,6 +838,8 @@ impl<B: Backend> Scheduler<B> {
         dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
+        doorbells: &mut InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
     ) -> Result<Fences> {
         let dependency_count = dependencies.len();
         super::trace::schedule(&packet, 0, dependency_count as i32);
@@ -819,7 +879,15 @@ impl<B: Backend> Scheduler<B> {
         };
         // All fallible scheduler setup precedes early hardware publication. The
         // scheduler still owns watchdog, credits and cancellation after push.
-        let inline = early && self.backend.try_early(&packet);
+        let inline = early
+            && self
+                .backend
+                .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+        if !inline {
+            // Wake firmware for any earlier deferred inline commands before
+            // handing this non-inline job to drm_sched.
+            doorbells.flush_now();
+        }
         // Why a command was queued instead of published inline (phase 2).
         let queued_reason = if dependency_count != 0 {
             2
@@ -853,7 +921,7 @@ impl<B: Backend> Scheduler<B> {
 
 #[kernel::macros::kunit_tests(asahi_g17_job_expiry)]
 mod tests {
-    use super::PublishedExpiry;
+    use super::{Engine, PublishedExpiry};
 
     #[test]
     fn only_an_expiry_after_a_published_one_is_again() {
@@ -867,5 +935,100 @@ mod tests {
         assert!(expiry.expire(true));
         // Published at the read stays published: a later unpublished read cannot reset it.
         assert!(expiry.expire(false));
+    }
+
+    #[test]
+    fn inline_doorbell_coalescing_flushes_on_engine_switch_fallback_and_drop() {
+        struct MockRun {
+            pending: Option<(Engine, u64)>,
+            rings: [Option<(Engine, u64)>; 8],
+            ring_count: usize,
+        }
+
+        impl MockRun {
+            fn new() -> Self {
+                Self {
+                    pending: None,
+                    rings: [None; 8],
+                    ring_count: 0,
+                }
+            }
+
+            fn ring(&mut self, engine: Engine, msg: u64) {
+                self.rings[self.ring_count] = Some((engine, msg));
+                self.ring_count += 1;
+            }
+
+            fn publish(&mut self, engine: Engine, msg: u64, defer: bool) {
+                if defer {
+                    if let Some((e, m)) = self.pending {
+                        if e != engine || m != msg {
+                            self.flush();
+                        } else {
+                            return;
+                        }
+                    }
+                    self.pending = Some((engine, msg));
+                } else {
+                    self.ring(engine, msg);
+                    if self.pending == Some((engine, msg)) {
+                        self.pending = None;
+                    } else if self.pending.is_some() {
+                        self.flush();
+                    }
+                }
+            }
+
+            fn flush(&mut self) {
+                if let Some((engine, msg)) = self.pending.take() {
+                    self.ring(engine, msg);
+                }
+            }
+        }
+
+        struct Guard<'a>(&'a mut MockRun);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.flush();
+            }
+        }
+
+        // Contiguous same-engine run [C, C, C] rings once, then engine switch [R, R] rings once.
+        let mut run = MockRun::new();
+        {
+            let mut g = Guard(&mut run);
+            g.0.publish(Engine::Compute, 0x102, true);
+            g.0.publish(Engine::Compute, 0x102, true);
+            g.0.publish(Engine::Compute, 0x102, false);
+            g.0.flush();
+            g.0.publish(Engine::Render, 0x100, true);
+            g.0.publish(Engine::Render, 0x100, false);
+            g.0.flush();
+        }
+        assert_eq!(run.ring_count, 2);
+        assert_eq!(run.rings[0], Some((Engine::Compute, 0x102)));
+        assert_eq!(run.rings[1], Some((Engine::Render, 0x100)));
+
+        // Early exit (drop) after a deferred publish always rings once and never double-rings.
+        let mut early_err = MockRun::new();
+        {
+            let g = Guard(&mut early_err);
+            g.0.publish(Engine::Compute, 0x102, true);
+        }
+        assert_eq!(early_err.ring_count, 1);
+        assert_eq!(early_err.rings[0], Some((Engine::Compute, 0x102)));
+        early_err.flush();
+        assert_eq!(early_err.ring_count, 1);
+
+        // Trailing non-notifying (e.g. host-only) command after a deferred publish still flushes.
+        let mut host_only_tail = MockRun::new();
+        {
+            let mut g = Guard(&mut host_only_tail);
+            g.0.publish(Engine::Render, 0x100, true);
+            // Trailing command did not call publish/notify; end-of-run flush rings the deferred one.
+            g.0.flush();
+        }
+        assert_eq!(host_only_tail.ring_count, 1);
+        assert_eq!(host_only_tail.rings[0], Some((Engine::Render, 0x100)));
     }
 }

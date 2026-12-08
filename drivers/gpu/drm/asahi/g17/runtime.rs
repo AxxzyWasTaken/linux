@@ -2706,11 +2706,56 @@ pub(super) struct PublicationBatch<'a> {
     spare: &'a kernel::sync::Mutex<SparePool>,
     batch: Option<KBox<DeferredBatch>>,
     overflow_owner: u64,
+    doorbells: Option<&'a mut InlineDoorbell>,
+    defer_doorbell: bool,
+    direct_handled: bool,
 }
 impl<'a> PublicationBatch<'a> {
     #[inline]
     fn lazy(spare: &'a kernel::sync::Mutex<SparePool>) -> Self {
-        Self { spare, batch: None, overflow_owner: 0 }
+        Self {
+            spare,
+            batch: None,
+            overflow_owner: 0,
+            doorbells: None,
+            defer_doorbell: false,
+            direct_handled: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_doorbell(
+        &mut self,
+        doorbells: &'a mut InlineDoorbell,
+        defer_doorbell: bool,
+    ) {
+        self.doorbells = Some(doorbells);
+        self.defer_doorbell = defer_doorbell;
+    }
+
+    #[inline]
+    pub(super) fn can_defer_doorbell(&self) -> bool {
+        self.defer_doorbell && self.doorbells.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_pending_doorbell(&self) -> bool {
+        self.doorbells.as_ref().is_some_and(|d| d.is_pending())
+    }
+
+    #[inline]
+    pub(super) fn doorbells_mut(&mut self) -> Option<&mut InlineDoorbell> {
+        self.doorbells.as_deref_mut()
+    }
+
+    #[inline]
+    pub(super) fn mark_direct_handled(&mut self) {
+        self.direct_handled = true;
+    }
+
+    #[inline]
+    pub(super) fn direct_handled(&self) -> bool {
+        self.direct_handled
     }
 
     #[inline]
@@ -2971,6 +3016,75 @@ impl compute::Host for ComputeHost<'_> {
     }
 }
 
+/// Per-publication doorbell disposition for direct inline publishers.
+#[derive(Clone, Copy)]
+pub(in crate::g17::runtime) struct DoorbellAction {
+    allow_defer: bool,
+    pub(in crate::g17::runtime) deferred: Option<u64>,
+    pub(in crate::g17::runtime) rung: Option<u64>,
+}
+
+impl DoorbellAction {
+    pub(in crate::g17::runtime) const fn new(allow_defer: bool) -> Self {
+        Self {
+            allow_defer,
+            deferred: None,
+            rung: None,
+        }
+    }
+
+    pub(in crate::g17::runtime) fn defer(&mut self, message: u64) -> bool {
+        if self.allow_defer {
+            self.deferred = Some(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::g17::runtime) fn note_rung(&mut self, message: u64) {
+        self.rung = Some(message);
+    }
+}
+
+/// Coalesced work doorbell held across a contiguous same-engine inline submit run.
+///
+/// Holds a preparation lease while a doorbell is pending so the session port stays
+/// live and sleep/recovery drains wait until the doorbell has been rung.
+pub(crate) struct InlineDoorbell {
+    pending: Option<DeferredDoorbell>,
+}
+
+struct DeferredDoorbell {
+    engine: super::job::Engine,
+    message: u64,
+    generation: u64,
+    lease: super::preparation::Lease,
+}
+
+impl InlineDoorbell {
+    pub(super) const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    pub(in crate::g17::runtime) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(in crate::g17::runtime) fn matches(
+        &self,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+    ) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.engine == engine
+                && pending.message == message
+                && pending.generation == generation
+        })
+    }
+}
+
 /// Publication into a bound, installed queue through the port alone. The caller checked the
 /// recovery state, full effort and the queue's binding; first installation never comes here.
 struct DirectHost<'a> {
@@ -2981,6 +3095,7 @@ struct DirectHost<'a> {
     m5_outer_guard: Option<kernel::sync::MutexGuard<'a, Option<(u32, u64, u64)>>>,
     m5: bool,
     generation: u64,
+    doorbell: DoorbellAction,
 }
 impl compute::Host for DirectHost<'_> {
     fn next_compute_publication(&mut self) -> Result<u64> {
@@ -3030,7 +3145,8 @@ impl compute::Host for DirectHost<'_> {
         self.port.publish_compute(self.outer.take().ok_or(EIO)?, slot).map(|_| ())
     }
     fn notify(&mut self, message: u64) -> Result {
-        if self.m5 && message >> super::MSG_TYPE_SHIFT == 0x83 && message & 3 == 2 {
+        let is_work = message >> super::MSG_TYPE_SHIFT == 0x83 && message & 3 == 2;
+        if self.m5 && is_work {
             let guard = self
                 .m5_outer_guard
                 .get_or_insert_with(|| self.port.m5_outer_lock());
@@ -3041,7 +3157,14 @@ impl compute::Host for DirectHost<'_> {
             // do not wait behind mailbox I/O.
             self.m5_outer_guard = None;
         }
-        self.port.notify(message)
+        if is_work && self.doorbell.defer(message) {
+            return Ok(());
+        }
+        let result = self.port.notify(message);
+        if result.is_ok() && is_work {
+            self.doorbell.note_rung(message);
+        }
+        result
     }
     fn note_submission(&mut self) -> Result {
         Ok(())
@@ -3915,6 +4038,74 @@ impl Backend {
     /// records on cross-context G17P), always onto the primary channel.
     /// None leaves the packet untouched for the device-mutex path, which owns binding, first
     /// installation, cross-channel barriers, render prefixes, replay and recovery.
+    pub(in crate::g17::runtime) fn record_deferred_doorbell(
+        &self,
+        doorbells: &mut InlineDoorbell,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+        lease: super::preparation::Lease,
+    ) -> Result {
+        if doorbells.matches(engine, message, generation) {
+            drop(lease);
+            return Ok(());
+        }
+        if doorbells.is_pending() {
+            self.flush_inline_doorbell_inner(doorbells)?;
+        }
+        doorbells.pending = Some(DeferredDoorbell {
+            engine,
+            message,
+            generation,
+            lease,
+        });
+        Ok(())
+    }
+
+    pub(in crate::g17::runtime) fn note_inline_doorbell_rung(
+        &self,
+        doorbells: &mut InlineDoorbell,
+        engine: super::job::Engine,
+        message: u64,
+        generation: u64,
+    ) -> Result {
+        if doorbells.matches(engine, message, generation) {
+            doorbells.pending = None;
+            return Ok(());
+        }
+        if doorbells.is_pending() {
+            return self.flush_inline_doorbell_inner(doorbells);
+        }
+        Ok(())
+    }
+
+    pub(in crate::g17::runtime) fn flush_inline_doorbell_inner(
+        &self,
+        doorbells: &mut InlineDoorbell,
+    ) -> Result {
+        let Some(pending) = doorbells.pending.take() else {
+            return Ok(());
+        };
+        let result = if let Some(port) = self.shared.port(&pending.lease) {
+            if !self.shared.crashed.load(Ordering::Acquire)
+                && port.generation() == pending.generation
+                && port.recovery_state().ok() == Some(0)
+            {
+                let res = port.notify(pending.message);
+                if res.is_err() {
+                    self.shared.lose_device_quietly();
+                }
+                res
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        drop(pending.lease);
+        result
+    }
+
     fn compute_direct(
         &self,
         packet: &Arc<super::job::Packet>,
@@ -4121,6 +4312,7 @@ impl Backend {
         } else {
             (None, false)
         };
+        let mut doorbell = DoorbellAction::new(deferred.can_defer_doorbell());
         let result = (|| {
             let mut queue = target_cell.lock()?;
             if !queue.installed()
@@ -4157,8 +4349,9 @@ impl Backend {
                 m5_outer_guard,
                 m5,
                 generation,
+                doorbell,
             };
-            Some(if direct_native.is_empty() {
+            let published = if direct_native.is_empty() {
                 queue.publish(
                     packet.clone(),
                     direct_frontier.as_slice(),
@@ -4173,10 +4366,40 @@ impl Backend {
                     &mut host,
                     &mut |event| deferred.push(event),
                 )
-            })
+            };
+            doorbell = host.doorbell;
+            Some(published)
         })();
         drop(cells);
         drop(direct);
+        let mut doorbell_err = None;
+        if let Some(doorbells) = deferred.doorbells_mut() {
+            if let Some(message) = doorbell.deferred {
+                if let Err(error) = self.record_deferred_doorbell(
+                    doorbells,
+                    crate::g17::job::Engine::Compute,
+                    message,
+                    generation,
+                    lease,
+                ) {
+                    doorbell_err = Some(error);
+                }
+            } else if let Some(message) = doorbell.rung {
+                drop(lease);
+                if let Err(error) = self.note_inline_doorbell_rung(
+                    doorbells,
+                    crate::g17::job::Engine::Compute,
+                    message,
+                    generation,
+                ) {
+                    doorbell_err = Some(error);
+                }
+            } else {
+                drop(lease);
+            }
+        } else {
+            drop(lease);
+        }
         if packet.is_published() {
             if let Some(sources) = packet.completion.sources() {
                 if cross_qid_mask != 0 {
@@ -4198,12 +4421,13 @@ impl Backend {
         } else {
             drop(direct_holds);
         }
-        let outcome = match result {
-            None => None,
-            Some(Err(error)) if (error == EAGAIN || error == EBUSY) && !packet.is_published() => {
+        let outcome = match (result, doorbell_err) {
+            (Some(Ok(())), Some(error)) => Some(Err(error)),
+            (None, _) => None,
+            (Some(Err(error)), _) if (error == EAGAIN || error == EBUSY) && !packet.is_published() => {
                 None
             }
-            Some(result) => Some(result),
+            (Some(result), _) => Some(result),
         };
         if outcome.is_none() && from_held {
             if let Some(claim) = m5_outer.take().filter(|claim| claim.remaining() != 0) {
@@ -4558,7 +4782,12 @@ impl Backend {
     /// Publishes a dependency-free compute command from its submit ioctl when
     /// its queue is already bound and nothing has to wait, as renders do. Any
     /// wait leaves the command, unpublished, to its scheduler.
-    pub(super) fn try_compute_early(&self, packet: &Arc<super::job::Packet>) -> bool {
+    pub(super) fn try_compute_early(
+        &self,
+        packet: &Arc<super::job::Packet>,
+        doorbells: &mut InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         if self.compute_backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
@@ -4582,12 +4811,22 @@ impl Backend {
             return true;
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = match self.compute_direct_packet(packet, &mut deferred) {
             Some(result) => result,
-            None => match deferred.ensure() {
-                Ok(batch) => self.compute_inline(packet, batch),
-                Err(error) => Err(error),
-            },
+            None => {
+                let flush = deferred
+                    .doorbells_mut()
+                    .map_or(Ok(()), |d| self.flush_inline_doorbell_inner(d));
+                if let Err(error) = flush {
+                    Err(error)
+                } else {
+                    match deferred.ensure() {
+                        Ok(batch) => self.compute_inline(packet, batch),
+                        Err(error) => Err(error),
+                    }
+                }
+            }
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
             deferred.finish_batch();
