@@ -386,20 +386,17 @@
 
 /*
  * The GPU's memory states by the busy share the GPU driver reports on J616c:
- * DCS 0, 2, 4 or 5 (DCS 0 for light work, keeping 309 ns latency) and fabric
- * 0, 0, 0 or 3, split at 160, 500
- * and 800 permille, and the top column with no share reported. The top
- * column matches apple_clpc_hw_t6041's DCS 5 / fabric 3 floor (full memory
- * bandwidth), so busy GPU work keeps it; light work such as scrolling a
- * browser gets the lower columns. With a 3 GB/s copy: DCS 0 / fabric 0
- * 5.46 W at 309 ns DRAM latency, DCS 3 6.22 W at 166 ns, DCS 4 6.92 W at
- * 114 ns, DCS 5 7.04 W at 113 ns.
+ * DCS 1, 2, 4 or 5 and fabric 0, 0, 2 or 3, split at 160, 500 and 700 permille,
+ * and the top column with no share reported. Keeping fabric 2 at 500..699
+ * permille and reaching full DCS 5 / fabric 3 at 700 permille prevents GPU+ANE
+ * split frames and 50-79% GPU-busy gaming workloads from dropping to fabric 0
+ * (~43 GB/s) or DCS 0 while light desktop work stays at DCS 1 / fabric 0.
  */
 &clpc {
 	compatible = "apple,t6041-max-clpc", "apple,t6041-clpc";
 	apple,ane-cpu-opp = <&t6041_p1_opp_3756>;
-	apple,gpu-busy-memory-states = <0 2 4 5>, <0 0 0 3>;
-	apple,gpu-busy-permille = <160 500 800>;
+	apple,gpu-busy-memory-states = <1 2 4 5>, <0 0 2 3>;
+	apple,gpu-busy-permille = <160 500 700>;
 };
 
 / {

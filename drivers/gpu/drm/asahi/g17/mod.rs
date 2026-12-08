@@ -1093,10 +1093,13 @@ impl Firmware {
     ) -> Result {
         // The performance-controller demand follows the requested effort; the firmware is
         // given, and the state records, the published value (InitData::submission_effort).
+        // On T6041, also honor host waiters (`state.waited()`) so frames resuming across short
+        // ANE/sync pauses do not drop to base effort (338 MHz).
+        let t6041 = shared.chip_id == crate::hw::t6041::CHIP_ID;
         let published = init.submission_effort(
             effort,
             state.waited(),
-            state.bound(),
+            state.bound() || (t6041 && state.waited()),
             state.compute_waited(),
         );
         port.set_effort_full(effort == power::FULL_EFFORT);
@@ -1211,10 +1214,11 @@ impl Firmware {
             return None;
         }
         let (configured_ms, user_overridden) = power::idle_hold_policy();
+        let t6041 = self.primary.state.shared.chip_id == crate::hw::t6041::CHIP_ID;
         let hold_ms = power::effective_idle_hold_ms(
             configured_ms,
             self.init.uses_base_for_light_work() && !user_overridden,
-            self.effort.bound(),
+            self.effort.bound() || (t6041 && self.effort.waited()),
             self.effort.compute_waited(),
         );
         for _ in 0..2 {
