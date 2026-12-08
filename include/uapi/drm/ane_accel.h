@@ -100,7 +100,7 @@ extern "C" {
 /* ABI version 3: most surfaces of one program */
 #define DRM_ANE_H16_SURFACES			4
 /* ABI version 3, minor 3: most surface banks of one program */
-#define DRM_ANE_H16_MAX_BANKS			4
+#define DRM_ANE_H16_MAX_BANKS			8
 
 /**
  * struct drm_ane_get_caps - DRM_IOCTL_ANE_GET_CAPS argument

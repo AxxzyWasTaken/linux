@@ -113,6 +113,15 @@ static void ane_h16_load_admission_test(struct kunit *test)
 	args.flags = 1;
 	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
 	KUNIT_EXPECT_FALSE(test, n->f.loading);
+	args.flags = 0;
+
+	/* Multi-bank cap: 8 accepted (faults on dummy user ptr), 9 rejected before admission. */
+	args.bank_count = 8;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EFAULT);
+	KUNIT_EXPECT_FALSE(test, n->f.loading);
+	args.bank_count = 9;
+	KUNIT_EXPECT_EQ(test, ane_h16_load_call(n, &args), -EINVAL);
+	KUNIT_EXPECT_FALSE(test, n->f.loading);
 }
 
 /*
@@ -638,6 +647,7 @@ static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, n);
 	/* Nonzero reserved, out-of-range bank and unknown flags fail before session state. */
+	KUNIT_EXPECT_EQ(test, DRM_ANE_H16_MAX_BANKS, 8);
 	args.reserved[0] = 1;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	args.reserved[0] = 0;
@@ -668,12 +678,18 @@ static void ane_h16_dmabuf_uapi_test(struct kunit *test)
 	args.flags = DRM_CLOEXEC | DRM_RDWR;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EACCES);
 
-	/* O_NONBLOCK during system sleep fails with -EAGAIN. */
+	/* O_NONBLOCK during system sleep fails with -EAGAIN; bank_idx 7 passes cap, 8 fails -EINVAL. */
 	n->s.asleep = true;
 	n->filp.f_flags = O_NONBLOCK;
 	args.index = 0;
 	args.flags = DRM_CLOEXEC;
+	args.bank_idx = 0;
 	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EAGAIN);
+	args.bank_idx = 7;
+	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EAGAIN);
+	args.bank_idx = 8;
+	KUNIT_EXPECT_EQ(test, ane_h16_export_dmabuf_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	args.bank_idx = 0;
 	n->s.asleep = false;
 	n->filp.f_flags = 0;
 
@@ -818,8 +834,18 @@ static void ane_h16_exec_sync_uapi_test(struct kunit *test)
 	args.in_fence_fd = -2;
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 
-	/* Synchronous path with no loaded program fails -EINVAL and clears out_fence_fd. */
+	/* Out-of-range bank_idx (8) fails before touching out_fence_fd; bank_idx 7 passes cap. */
 	args.in_fence_fd = -1;
+	args.out_fence_fd = 42;
+	args.bank_idx = 8;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	KUNIT_EXPECT_EQ(test, args.out_fence_fd, 42);
+	args.bank_idx = 7;
+	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
+	KUNIT_EXPECT_EQ(test, args.out_fence_fd, -1);
+
+	/* Synchronous path with no loaded program fails -EINVAL and clears out_fence_fd. */
+	args.bank_idx = 0;
 	args.out_fence_fd = 42;
 	KUNIT_EXPECT_EQ(test, ane_h16_exec_sync_ioctl(&n->a.drm, &args, &n->file), -EINVAL);
 	KUNIT_EXPECT_EQ(test, args.out_fence_fd, -1);
@@ -1876,7 +1902,7 @@ static int ane_h16_test_sync_wait_thread(void *arg)
 	struct ane_h16_test_sync_wait *w = arg;
 
 	complete(&w->started);
-	w->ret = ane_h16_exec_sync_blocking(w->drm, w->file, 1, false, w->in_fence);
+	w->ret = ane_h16_exec_sync_blocking(w->drm, w->file, 1, 0, false, w->in_fence);
 	complete(&w->done);
 	return 0;
 }

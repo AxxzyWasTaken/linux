@@ -282,7 +282,7 @@ struct ane_h16_export {
 	struct list_head node;
 };
 
-#define ANE_H16_MAX_BANKS 4
+#define ANE_H16_MAX_BANKS 8
 
 struct ane_h16_bank {
 	struct ane_fw_surface surfaces[ANE_H16_SURFACES];
