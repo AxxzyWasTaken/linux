@@ -840,13 +840,17 @@ impl Payload<'_> {
         let attachment_rule = if m5 { AttachmentRule::Hint } else { AttachmentRule::Mapped };
         match self {
             Self::Render(cmd, _, attachments, ray_query, resources) => {
-                let flags = if m5 {
+                let mut flags = if m5 {
                     RENDER_FLAGS
-                } else if variant.render_stage_prefixes {
-                    RENDER_FLAGS & !(M5_RENDER_FLAGS & !STAGE_PREFIXES)
                 } else {
                     RENDER_FLAGS & !M5_RENDER_FLAGS
                 };
+                if variant.render_stage_prefixes {
+                    flags |= STAGE_PREFIXES;
+                }
+                if variant.v26b123 {
+                    flags |= WHOLE_ATTACHMENTS;
+                }
                 if cmd.flags & !flags != 0
                     || (!m5 && resources.is_some())
                     || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
@@ -1357,5 +1361,14 @@ mod stream_tests {
         cmd.sample_size_B = 16;
         let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
         assert!(payload.validate(&window, &V25G83, &Mapped).is_ok());
+
+        // DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS: accepted on M5 and T6041 26B123, rejected elsewhere.
+        cmd.flags = WHOLE_ATTACHMENTS;
+        let payload = Payload::Render(&cmd, None, [&Attachments::EMPTY; 2], None, None);
+        assert!(payload.validate(&window, &V26A428_M5, &Mapped).is_ok());
+        assert!(payload.validate(&window, &V26B123, &Mapped).is_ok());
+        assert_eq!(payload.validate(&window, &V26A428, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V25G83, &Mapped).err(), Some(EINVAL));
+        assert_eq!(payload.validate(&window, &V25F84, &Mapped).err(), Some(EINVAL));
     }
 }

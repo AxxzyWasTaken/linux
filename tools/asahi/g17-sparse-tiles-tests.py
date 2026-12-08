@@ -154,6 +154,7 @@ __M5_MSAA__
 #[derive(Copy, Clone)]
 struct Variant {
     m5_commands: bool,
+    v26b123: bool,
     fragment_busy: bool,
     few_primitives: bool,
     render_stage_prefixes: bool,
@@ -211,6 +212,7 @@ fn mock_gpu(chip_id: u32, m5_commands: bool) -> Gpu {
         shared: Shared {
             variant: Variant {
                 m5_commands,
+                v26b123: chip_id == 0x6041 && !m5_commands,
                 fragment_busy: false,
                 few_primitives: true,
                 render_stage_prefixes: true,
