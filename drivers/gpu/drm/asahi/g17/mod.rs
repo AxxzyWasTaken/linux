@@ -2313,6 +2313,8 @@ impl Gpu {
         let feed = feed::Feed::new(
             if m5 {
                 &feed::Policy::M5
+            } else if cfg.chip_id == crate::hw::t6041::CHIP_ID {
+                &feed::Policy::T6041
             } else {
                 &feed::Policy::DEFAULT
             },
