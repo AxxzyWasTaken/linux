@@ -35,10 +35,12 @@ pub(super) const BASE: Config = Config {
     reserved_slots: &RESERVED_SLOTS,
     perf: Some(&PERF),
     opps: OPPS,
+    // Invalidate ranges with ARMv8.4 range TLBI (`tlbi rvae1os`) instead of up to 2048
+    // page-by-page `tlbi vae1os` instructions, while keeping table writes cleaned to PoC.
     uat_quirks: UatQuirks {
         reserved_tables: true,
         clean_tables: true,
-        page_tlbi: true,
+        page_tlbi: false,
         handoff_lock: false,
         handoff_slot: 0xffff_ffff,
         handoff_unk2: 0,
