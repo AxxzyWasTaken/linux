@@ -1519,8 +1519,8 @@ struct Shared {
     #[pin]
     render_collector: Mutex<runtime::DeferredBatch>,
     /// Restrict each scheduler's ordered submit queue to the creating CPU's cluster, beside the
-    /// event work. Single-die M5 parts leave schedulers unrestricted so queues created on one
-    /// thread do not contend on a single cluster under multi-queue load.
+    /// event work. Single-die M5 and T6041 (M4 Max) parts leave schedulers unrestricted so queues
+    /// created on one thread do not contend on a single cluster under multi-queue load.
     pin_scheduler_cluster: bool,
     /// The CPU of the last publication, `u32::MAX` before the first.
     submitter: AtomicU32,
@@ -2415,7 +2415,7 @@ impl Gpu {
                     "g17::Shared::worker_deferred"
                 ),
                 render_collector <- new_mutex!(render_collector, "g17::Shared::render_collector"),
-                pin_scheduler_cluster: !m5 || id.num_dies > 1,
+                pin_scheduler_cluster: (!m5 && cfg.chip_id != crate::hw::t6041::CHIP_ID) || id.num_dies > 1,
                 submitter: AtomicU32::new(u32::MAX),
                 grow <- new_work!("g17::Shared::grow"),
                 reclaim_work <- new_work!("g17::Shared::reclaim_work"),
