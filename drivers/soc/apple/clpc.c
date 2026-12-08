@@ -3041,6 +3041,9 @@ static const struct apple_clpc_hw apple_clpc_hw_t6041 = {
 	.gpu_demand = false,
 	.gpu_input = true,
 	.ane = { [APPLE_CLPC_DCS] = 5, [APPLE_CLPC_SOC] = 3 },
+	.ane_cluster = 2,
+	.ane_cluster_khz = 3756000,
+	.ane_cluster_machine = "apple,t6041",
 	.idle_on_time = true,
 	.low_power_khz = 2808000,
 };
