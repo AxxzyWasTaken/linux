@@ -928,6 +928,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 let next_same_engine = engine.is_some()
                     && i + 1 < total
                     && pending[i + 1].command.as_ref().map(Engine::of) == engine;
+                let defer_doorbell = active_inline_engine == engine && next_same_engine;
                 let guard = guards.next().ok_or(EIO)?;
                 let inline_published = self.enqueue(
                     id,
@@ -939,7 +940,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     shared_inputs.as_ref(),
                     batch_renders,
                     &mut doorbells,
-                    next_same_engine,
+                    defer_doorbell,
                 )?;
                 enqueued += 1;
                 if !next_same_engine || !inline_published {
