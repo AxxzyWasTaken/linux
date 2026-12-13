@@ -103,10 +103,6 @@ static inline void arch_leave_lazy_mmu_mode(void)
 #define flush_tlb_fix_spurious_fault(vma, address, ptep)	\
 	__flush_tlb_page(vma, address, TLBF_NOBROADCAST | TLBF_NONOTIFY)
 
-#define flush_tlb_fix_spurious_fault_pmd(vma, address, pmdp)			\
-	__flush_tlb_range(vma, address, address + PMD_SIZE, PMD_SIZE, 2,	\
-			  TLBF_NOBROADCAST | TLBF_NONOTIFY | TLBF_NOWALKCACHE)
-
 #define pte_ERROR(e)	\
 	pr_err("%s:%d: bad pte %016llx.\n", __FILE__, __LINE__, pte_val(e))
 
@@ -1299,8 +1295,21 @@ static inline int pmdp_set_access_flags(struct vm_area_struct *vma,
 					pmd_t entry, int dirty)
 {
 	return __ptep_set_access_flags_anysz(vma, address, (pte_t *)pmdp,
-					     pmd_pte(entry), dirty, PMD_SIZE);
+					     pmd_pte(entry), dirty,
+					     pmd_size_mm(vma->vm_mm));
 }
+
+static inline void flush_tlb_fix_spurious_fault_pmd(struct vm_area_struct *vma,
+						    unsigned long address,
+						    pmd_t *pmdp)
+{
+	unsigned long size = pmd_size_mm(vma->vm_mm);
+	unsigned long addr = round_down(address, size);
+
+	__flush_tlb_range(vma, addr, addr + size, size, 2,
+			  TLBF_NOBROADCAST | TLBF_NONOTIFY | TLBF_NOWALKCACHE);
+}
+#define flush_tlb_fix_spurious_fault_pmd flush_tlb_fix_spurious_fault_pmd
 #endif
 
 #ifdef CONFIG_PAGE_TABLE_CHECK
@@ -1317,6 +1326,63 @@ static inline bool pmd_user_accessible_page(struct mm_struct *mm, unsigned long 
 static inline bool pud_user_accessible_page(struct mm_struct *mm, unsigned long addr, pud_t pud)
 {
 	return pud_valid(pud) && !pud_table(pud) && (pud_user(pud) || pud_user_exec(pud));
+}
+#endif
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+static inline void set_subpage_pmd_at(struct mm_struct *mm, unsigned long addr,
+				      pmd_t *pmdp, pmd_t pmd)
+{
+	VM_WARN_ON_ONCE(addr & ~pmd_mask_mm(mm));
+	__sync_cache_and_tags(pmd_pte(pmd), pmd_size_mm(mm) >> PAGE_SHIFT);
+	set_pmd(pmdp, pmd);
+}
+
+static inline pmd_t pmdp_collapse_flush_subpage(struct vm_area_struct *vma,
+						unsigned long addr, pmd_t *pmdp)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	pmd_t pmd;
+
+	VM_WARN_ON_ONCE(addr & ~pmd_mask_mm(mm));
+	pmd = __pmd(xchg_relaxed(&pmd_val(*pmdp), 0));
+	VM_WARN_ON_ONCE(pmd_trans_huge(pmd));
+	flush_tlb_range(vma, addr, addr + pmd_size_mm(mm));
+	return pmd;
+}
+
+static inline void sync_subpage_pmd_table(struct mm_struct *mm,
+					  unsigned long addr,
+					  pte_t *table, pmd_t old)
+{
+	const unsigned int slots = pmd_size_mm(mm) >> mm_page_shift(mm);
+	const u64 addr_mask = arm64_user_leaf_addr_mask(mm);
+	const pteval_t want_attr = (pmd_val(old) & ~addr_mask) |
+				   (PTE_TYPE_PAGE & ~PTE_VALID);
+	const pte_t cur0 = __ptep_get(table);
+	const pteval_t cur_attr = pte_val(cur0) & ~(addr_mask | PTE_CONT);
+	const bool valid = pte_valid(__pte(want_attr));
+	unsigned int i;
+
+	if (cur_attr == want_attr)
+		return;
+
+#ifdef CONFIG_PAGE_TABLE_CHECK
+	{
+		pte_t target0 = __pte((pte_val(cur0) & addr_mask) | want_attr);
+
+		if (pte_user_accessible_page(mm, addr, cur0) !=
+		    pte_user_accessible_page(mm, addr, target0))
+			page_table_check_ptes_set(mm, addr, table, target0, slots);
+	}
+#endif
+	for (i = 0; i < slots; i++) {
+		pte_t ptent = __ptep_get(table + i);
+		pteval_t cont = valid ? (pte_val(ptent) & PTE_CONT) : 0;
+
+		__set_pte_nosync(table + i,
+				 __pte((pte_val(ptent) & addr_mask) | want_attr | cont));
+	}
 }
 #endif
 

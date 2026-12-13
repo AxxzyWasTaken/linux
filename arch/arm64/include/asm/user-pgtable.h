@@ -164,6 +164,14 @@ static inline pte_t *pte_offset_kernel_mm(struct mm_struct *mm, pmd_t *pmd,
 #define p4d_mask_mm(mm) (~(p4d_size_mm(mm) - 1))
 #define pgd_mask_mm(mm) (~(pgd_size_mm(mm) - 1))
 
+static inline unsigned long pmd_pfn_mm(const struct mm_struct *mm, pmd_t pmd)
+{
+	if (arm64_mm_alt_granule(mm))
+		return (__pmd_to_phys(pmd) & pmd_mask_mm(mm)) >> PAGE_SHIFT;
+	return pmd_pfn(pmd);
+}
+#define pmd_pfn_mm pmd_pfn_mm
+
 static inline unsigned long arm64_user4k_addr_end(unsigned long addr,
 						  unsigned long end, unsigned int shift)
 {

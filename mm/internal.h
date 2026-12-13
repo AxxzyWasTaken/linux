@@ -47,6 +47,19 @@ static inline bool subpage_pmd_mm(const struct mm_struct *mm)
 
 static inline void split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 				     unsigned long addr) { }
+
+static inline void set_subpage_pmd_at(struct mm_struct *mm, unsigned long addr,
+				      pmd_t *pmdp, pmd_t pmd)
+{
+	BUILD_BUG();
+}
+
+static inline pmd_t pmdp_collapse_flush_subpage(struct vm_area_struct *vma,
+						unsigned long addr, pmd_t *pmdp)
+{
+	BUILD_BUG();
+	return __pmd(0);
+}
 #endif
 
 /* Internal core VMA manipulation functions. */

@@ -84,7 +84,7 @@ void damon_pmdp_mkold(pmd_t *pmd, struct vm_area_struct *vma, unsigned long addr
 	unsigned long pfn;
 
 	if (likely(pmd_present(pmdval)))
-		pfn = pmd_pfn(pmdval);
+		pfn = pmd_pfn_mm(vma->vm_mm, pmdval);
 	else
 		pfn = softleaf_to_pfn(softleaf_from_pmd(pmdval));
 
@@ -94,7 +94,8 @@ void damon_pmdp_mkold(pmd_t *pmd, struct vm_area_struct *vma, unsigned long addr
 
 	if (likely(pmd_present(pmdval)))
 		young |= pmdp_test_and_clear_young(vma, addr, pmd);
-	young |= mmu_notifier_clear_young(vma->vm_mm, addr, addr + HPAGE_PMD_SIZE);
+	young |= mmu_notifier_clear_young(vma->vm_mm, addr,
+					  addr + pmd_size_mm(vma->vm_mm));
 	if (young)
 		folio_set_young(folio);
 

@@ -209,6 +209,13 @@ static inline pgd_t *pgd_offset_pgd(pgd_t *pgd, unsigned long address)
 #define pgd_mask_mm(mm) PGDIR_MASK
 #endif
 
+#ifndef pmd_pfn_mm
+static inline unsigned long pmd_pfn_mm(const struct mm_struct *mm, pmd_t pmd)
+{
+	return pmd_pfn(pmd);
+}
+#endif
+
 #ifndef pte_table_bytes_mm
 #define pte_table_bytes_mm(mm) (PTRS_PER_PTE * sizeof(pte_t))
 #define pmd_table_bytes_mm(mm) (PTRS_PER_PMD * sizeof(pmd_t))

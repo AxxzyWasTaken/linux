@@ -1001,6 +1001,11 @@ pmd_table:
 	    (!pmd_present(pmd) || pmd_leaf(pmd))) {
 		ptl = pmd_lock(vma->vm_mm, pmdp);
 		pmd = pmdp_get(pmdp);
+		if (subpage_pmd_mm(vma->vm_mm) && pmd_trans_huge(pmd)) {
+			spin_unlock(ptl);
+			split_subpage_pmd(vma, pmdp, addr);
+			goto pmd_table;
+		}
 
 		entry_size = pmd_size_mm(vma->vm_mm);
 		fw->level = FW_LEVEL_PMD;
@@ -1019,7 +1024,7 @@ pmd_table:
 				goto found;
 			} else if ((flags & FW_ZEROPAGE) &&
 				    is_huge_zero_pmd(pmd)) {
-				page = pfn_to_page(pmd_pfn(pmd));
+				page = pfn_to_page(pmd_pfn_mm(vma->vm_mm, pmd));
 				zeropage = true;
 				goto found;
 			}

@@ -758,16 +758,18 @@ static int check_hwpoisoned_entry(pte_t pte, unsigned long addr, short shift,
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 static int check_hwpoisoned_pmd_entry(pmd_t *pmdp, unsigned long addr,
+				      struct vm_area_struct *vma,
 				      struct hwpoison_walk *hwp)
 {
 	pmd_t pmd = *pmdp;
-	unsigned long pfn;
+	unsigned long pfn, nr_pages;
 	unsigned long hwpoison_vaddr;
 
 	if (!pmd_present(pmd))
 		return 0;
-	pfn = pmd_pfn(pmd);
-	if (pfn <= hwp->pfn && hwp->pfn < pfn + HPAGE_PMD_NR) {
+	pfn = pmd_pfn_mm(vma->vm_mm, pmd);
+	nr_pages = pmd_size_mm(vma->vm_mm) >> PAGE_SHIFT;
+	if (pfn <= hwp->pfn && hwp->pfn < pfn + nr_pages) {
 		hwpoison_vaddr = addr + ((hwp->pfn - pfn) << PAGE_SHIFT);
 		set_to_kill(&hwp->tk, hwpoison_vaddr, PAGE_SHIFT);
 		return 1;
@@ -776,6 +778,7 @@ static int check_hwpoisoned_pmd_entry(pmd_t *pmdp, unsigned long addr,
 }
 #else
 static int check_hwpoisoned_pmd_entry(pmd_t *pmdp, unsigned long addr,
+				      struct vm_area_struct *vma,
 				      struct hwpoison_walk *hwp)
 {
 	return 0;
@@ -792,7 +795,7 @@ static int hwpoison_pte_range(pmd_t *pmdp, unsigned long addr,
 
 	ptl = pmd_trans_huge_lock(pmdp, walk->vma);
 	if (ptl) {
-		ret = check_hwpoisoned_pmd_entry(pmdp, addr, hwp);
+		ret = check_hwpoisoned_pmd_entry(pmdp, addr, walk->vma, hwp);
 		spin_unlock(ptl);
 		goto out;
 	}

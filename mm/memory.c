@@ -875,8 +875,9 @@ struct page *vm_normal_page_pmd(struct vm_area_struct *vma, unsigned long addr,
 {
 	auto entry = pmd_val(pmd);
 
-	return __vm_normal_page(vma, addr, pmd_pfn(pmd), pmd_special(pmd),
-				&entry, sizeof(entry), PGTABLE_LEVEL_PMD);
+	return __vm_normal_page(vma, addr, pmd_pfn_mm(vma->vm_mm, pmd),
+				pmd_special(pmd), &entry, sizeof(entry),
+				PGTABLE_LEVEL_PMD);
 }
 
 /**
@@ -7055,7 +7056,7 @@ static vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 	mm_subpage_deposit(owners[0], table);
 	/* Publish the backing data and complete fragment before the block. */
 	smp_wmb();
-	set_pmd(vmf->pmd, pmd_mkhuge(pte_pmd(entry)));
+	set_subpage_pmd_at(mm, addr, vmf->pmd, pmd_mkhuge(pte_pmd(entry)));
 	folio_add_lru_vma(folio, vma);
 	spin_unlock(vmf->ptl);
 	kfree(owners);
@@ -9012,11 +9013,45 @@ retry_pud:
 	if (pmd_trans_huge(vmf.orig_pmd)) {
 #ifdef CONFIG_MM_SUBPAGE_PMD
 		if (subpage_pmd_mm(mm)) {
-			/* A racing writer can arrive after the first fault won. */
 			vmf.ptl = pmd_lock(mm, vmf.pmd);
 			vmf.orig_pmd = pmdp_get(vmf.pmd);
-			if (pmd_trans_huge(vmf.orig_pmd) && !pmd_young(vmf.orig_pmd))
-				set_pmd(vmf.pmd, pmd_mkyoung(vmf.orig_pmd));
+			if (!pmd_trans_huge(vmf.orig_pmd)) {
+				spin_unlock(vmf.ptl);
+				if (pmd_none(vmf.orig_pmd) ||
+				    pmd_present(vmf.orig_pmd))
+					goto fallback;
+				return 0;
+			}
+			/*
+			 * Demote on PROT_NONE, non-writable write/unshare, or
+			 * non-executable instruction faults so handle_pte_fault()
+			 * resolves permissions/COW without looping.
+			 */
+			if (pmd_protnone(vmf.orig_pmd) ||
+			    ((flags & (FAULT_FLAG_WRITE | FAULT_FLAG_UNSHARE)) &&
+			     !pmd_write(vmf.orig_pmd)) ||
+			    ((flags & FAULT_FLAG_INSTRUCTION) &&
+			     !pmd_user_exec(vmf.orig_pmd))) {
+				spin_unlock(vmf.ptl);
+				split_subpage_pmd(vma, vmf.pmd, vmf.address);
+				goto fallback;
+			}
+			{
+				pmd_t entry = pmd_mkyoung(vmf.orig_pmd);
+				bool write = flags & FAULT_FLAG_WRITE;
+
+				if (write)
+					entry = pmd_mkdirty(entry);
+				if (pmdp_set_access_flags(vma,
+							  vmf.address & pmd_mask_mm(mm),
+							  vmf.pmd, entry, write))
+					update_mmu_cache_pmd(vma, vmf.address,
+							     vmf.pmd);
+				else
+					flush_tlb_fix_spurious_fault_pmd(vma,
+									 vmf.address,
+									 vmf.pmd);
+			}
 			spin_unlock(vmf.ptl);
 			return 0;
 		}
@@ -9461,8 +9496,8 @@ retry:
 			goto retry;
 		}
 		r = pfnmap_args_setup(args, lock, NULL, pmd_pgprot(pmd),
-				      PFN_PHYS(pmd_pfn(pmd)), pmd_mask_mm(mm), pmd_write(pmd),
-				      pmd_special(pmd));
+				      PFN_PHYS(pmd_pfn_mm(mm, pmd)), pmd_mask_mm(mm),
+				      pmd_write(pmd), pmd_special(pmd));
 		if (r)
 			spin_unlock(lock);
 		return r;

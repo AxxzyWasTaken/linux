@@ -1815,10 +1815,11 @@ void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table)
 }
 
 /*
- * Only ever installed on an empty PMD. The block starts young, writable
- * and dirty. Before any permission or ownership change, expose the same
- * PTEs that were accounted at fault time. Access aging may conservatively
- * leave the PTEs young. No allocation, refcount change or rmap conversion.
+ * Demote a 2 MiB subpage PMD block to its deposited L3 PTE fragment.
+ * Capture any concurrent hardware AF/DBM updates when invalidating the
+ * block, then synchronize the deposited PTEs if permissions, accessed,
+ * or dirty state diverged from the block descriptor before publishing
+ * the table. No allocation, refcount change, or rmap conversion.
  */
 void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 			 unsigned long addr)
@@ -1834,8 +1835,7 @@ void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	if (!pmd_trans_huge(old))
 		goto out;
 	addr &= pmd_mask_mm(mm);
-	/* pmd_pfn() rounds down to the native block size. */
-	ext = subpage_ext_get(pmd_page(old));
+	ext = subpage_ext_get(pfn_to_page(pmd_pfn_mm(mm, old)));
 	subext = page_ext_data(ext, &mm_subpage_ext_ops);
 	owner = rcu_dereference(subext->owner);
 	table = owner->pool->pte_fragment;
@@ -1844,8 +1844,9 @@ void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	page_ext_put(ext);
 
 	/* Present-invalid keeps racing faults from installing a new table. */
-	set_pmd(pmd, pmd_mkinvalid(old));
+	old = __pmd(xchg_relaxed(&pmd_val(*pmd), pmd_val(pmd_mkinvalid(old))));
 	flush_pmd_tlb_range(vma, addr, addr + pmd_size_mm(mm));
+	sync_subpage_pmd_table(mm, addr, table, old);
 	/* Pair with lockless table walks, as in pmd_install(). */
 	smp_wmb();
 	pmd_populate(mm, pmd, table);
