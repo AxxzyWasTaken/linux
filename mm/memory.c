@@ -6988,6 +6988,20 @@ static unsigned long anon_subpage_missing_mask(pte_t *first, unsigned int nr,
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 #ifdef CONFIG_MM_SUBPAGE_PMD
+static bool subpage_pmd_fault_eager(vm_flags_t vm_flags)
+{
+	/*
+	 * Explicit MADV_HUGEPAGE VMAs opt into eager 2 MiB fault-time
+	 * allocation. For non-madvise VMAs (e.g. hugepages-2048kB=always),
+	 * defer promotion to density-gated khugepaged unless direct defrag
+	 * (defrag=always) is configured, avoiding sparse 512x RSS bloat.
+	 */
+	if (vm_flags & VM_HUGEPAGE)
+		return true;
+	return test_bit(TRANSPARENT_HUGEPAGE_DEFRAG_DIRECT_FLAG,
+			&transparent_hugepage_flags);
+}
+
 /*
  * A private, write-first block can keep all 512 logical PTE mappings
  * intact until the first operation needing finer granularity. Never
@@ -7058,6 +7072,7 @@ static vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 	smp_wmb();
 	set_subpage_pmd_at(mm, addr, vmf->pmd, pmd_mkhuge(pte_pmd(entry)));
 	folio_add_lru_vma(folio, vma);
+	deferred_split_folio(folio, false);
 	spin_unlock(vmf->ptl);
 	kfree(owners);
 	count_mthp_stat(order, MTHP_STAT_ANON_FAULT_ALLOC);
@@ -8982,7 +8997,7 @@ retry_pud:
 	if (subpage_pmd_mm(mm) && pmd_none(*vmf.pmd) &&
 	    (flags & FAULT_FLAG_WRITE) && (vm_flags & VM_WRITE) &&
 	    vma_is_anonymous(vma) && !(vm_flags & (VM_SHARED | VM_DROPPABLE)) &&
-	    !userfaultfd_armed(vma) &&
+	    !userfaultfd_armed(vma) && subpage_pmd_fault_eager(vm_flags) &&
 	    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, get_order(SZ_2M))) {
 		ret = do_anonymous_subpage_pmd(&vmf);
 		if (ret != VM_FAULT_FALLBACK)

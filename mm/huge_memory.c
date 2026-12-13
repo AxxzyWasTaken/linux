@@ -5,6 +5,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <kunit/visibility.h>
 #include <linux/mm.h>
 #include <linux/mm_subpage.h>
 #include <linux/sched.h>
@@ -4650,32 +4651,52 @@ static unsigned long deferred_split_count(struct shrinker *shrink,
 	return count ?: SHRINK_EMPTY;
 }
 
-static bool thp_underused(struct folio *folio)
+VISIBLE_IF_KUNIT bool thp_underused(struct folio *folio)
 {
-	int num_zero_pages = 0, num_filled_pages = 0;
-	int i;
-
-	if (khugepaged_max_ptes_none == HPAGE_PMD_NR - 1)
-		return false;
+	unsigned int nr_pages = folio_nr_pages(folio);
+	unsigned int num_zero_pages = 0, num_filled_pages = 0;
+	unsigned int max_zero, i;
 
 	if (folio_contain_hwpoisoned_page(folio))
 		return false;
 
-	for (i = 0; i < folio_nr_pages(folio); i++) {
+	if (nr_pages < HPAGE_PMD_NR) {
+		if (khugepaged_max_ptes_none == HPAGE_PMD_NR - 1) {
+			/*
+			 * Native 32 MiB THP disables underused splitting when
+			 * max_ptes_none == HPAGE_PMD_NR - 1. Subpage-owned
+			 * folios intentionally still split if >50% of their
+			 * native pages are zero to cap sparse 4K RSS bloat.
+			 */
+			if (!mm_subpage_folio_has_owner(folio))
+				return false;
+			max_zero = nr_pages / 2;
+		} else {
+			max_zero = mult_frac(khugepaged_max_ptes_none,
+					     nr_pages, HPAGE_PMD_NR);
+		}
+	} else {
+		if (khugepaged_max_ptes_none == HPAGE_PMD_NR - 1)
+			return false;
+		max_zero = khugepaged_max_ptes_none;
+	}
+
+	for (i = 0; i < nr_pages; i++) {
 		if (pages_identical(folio_page(folio, i), ZERO_PAGE(0))) {
-			if (++num_zero_pages > khugepaged_max_ptes_none)
+			if (++num_zero_pages > max_zero)
 				return true;
 		} else {
 			/*
 			 * Another path for early exit once the number
 			 * of non-zero filled pages exceeds threshold.
 			 */
-			if (++num_filled_pages >= HPAGE_PMD_NR - khugepaged_max_ptes_none)
+			if (++num_filled_pages >= nr_pages - max_zero)
 				return false;
 		}
 	}
 	return false;
 }
+EXPORT_SYMBOL_IF_KUNIT(thp_underused);
 
 static enum lru_status deferred_split_isolate(struct list_head *item,
 					      struct list_lru_one *lru,

@@ -56,10 +56,12 @@ config MM_SUBPAGE_PMD
 	depends on ARM64_USER4K_EXPERIMENTAL && ARM64_16K_PAGES
 	depends on TRANSPARENT_HUGEPAGE && ARM64_CONTPTE
 	help
-	  Use the 2048kB anonymous THP policy for write faults in empty,
-	  aligned 4K PMDs. Retain a 4K table for allocation-free demotion.
-	  This does not enable file mappings or background collapse.
-	  Leave disabled unless testing mixed-granule block mappings.
+	  Use the 2048kB anonymous THP policy for aligned 4K PMDs, retaining a
+	  4K table for allocation-free demotion. Eager first-write allocation is
+	  gated on VM_HUGEPAGE or direct defrag (defrag=always); other eligible
+	  VMAs are promoted via density-gated khugepaged or MADV_COLLAPSE.
+	  This does not enable file mappings. Leave disabled unless testing
+	  mixed-granule block mappings.
 
 config ARM64_CPUINFO_KUNIT_TEST
 	bool "KUnit tests for the /proc/cpuinfo model name" if !KUNIT_ALL_TESTS

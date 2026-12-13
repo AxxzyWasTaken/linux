@@ -349,16 +349,43 @@ struct rmap_walk_arg {
 
 #ifdef CONFIG_MM_SUBPAGE
 static void remove_migration_subpage(struct page *page,
-		struct page_vma_mapped_walk *pvmw, pte_t old)
+		struct page_vma_mapped_walk *pvmw, pte_t old,
+		bool map_unused_to_zeropage)
 {
 	struct folio *folio = page_folio(page);
 	struct vm_area_struct *vma = pvmw->vma;
 	softleaf_t entry = softleaf_from_pte(old);
+	unsigned int offset = pte_swp_subpage_offset(old);
+	unsigned int size = mm_page_size(vma->vm_mm);
 	struct mm_subpage *slot;
 	pte_t pte;
 	int ret;
 
-	slot = mm_subpage_migrate_restore_page(page, pte_swp_subpage_offset(old));
+	if (map_unused_to_zeropage && !PageCompound(page) && !PageHWPoison(page) &&
+	    !folio_test_mlocked(folio) && !(READ_ONCE(vma->vm_flags) & VM_LOCKED) &&
+	    !mm_forbids_zeropage(vma->vm_mm)) {
+		void *kaddr = kmap_local_page(page);
+		bool is_zero = !memchr_inv(kaddr + offset, 0, size);
+
+		kunmap_local(kaddr);
+		if (is_zero) {
+			pte = pte_mkspecial(pfn_pte(zero_pfn(pvmw->address),
+						    READ_ONCE(vma->vm_page_prot)));
+			if (pte_swp_soft_dirty(old))
+				pte = pte_mksoft_dirty(pte);
+			if (pte_swp_uffd(old))
+				pte = pte_mkuffd(pte);
+			if (pte_swp_uffd(old) && userfaultfd_rwp(vma))
+				pte = pte_modify(pte, PAGE_NONE);
+			set_pte_at(vma->vm_mm, pvmw->address, pvmw->pte, pte);
+			dec_mm_counter(vma->vm_mm, MM_ANONPAGES);
+			trace_remove_migration_pte(pvmw->address, pte_val(pte), 0);
+			update_mmu_cache(vma, pvmw->address, pvmw->pte);
+			return;
+		}
+	}
+
+	slot = mm_subpage_migrate_restore_page(page, offset);
 	pte = phys_pte_mm(vma->vm_mm, mm_subpage_phys(slot), READ_ONCE(vma->vm_page_prot));
 	if (!softleaf_is_migration_young(entry))
 		pte = pte_mkold(pte);
@@ -422,7 +449,9 @@ static bool remove_migration_pte(struct folio *folio,
 
 #ifdef CONFIG_MM_SUBPAGE
 		if (mm_page_size(vma->vm_mm) < PAGE_SIZE && folio_test_anon(folio)) {
-			remove_migration_subpage(folio_page(folio, idx), &pvmw, old_pte);
+			remove_migration_subpage(folio_page(folio, idx), &pvmw,
+						 old_pte,
+						 rmap_walk_arg->map_unused_to_zeropage);
 			continue;
 		}
 #endif

@@ -19,6 +19,10 @@
 #include <linux/leafops.h>
 #include <linux/tracepoint-defs.h>
 
+#if IS_ENABLED(CONFIG_KUNIT) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+bool thp_underused(struct folio *folio);
+#endif
+
 /*
  * A smaller-granule block is a set of ordinary subpage mappings with
  * identical attributes. Never pass one to native THP code.

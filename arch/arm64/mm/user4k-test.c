@@ -14671,6 +14671,9 @@ static void user4k_block_demote(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, vma);
 	mm = vma->vm_mm;
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+	mmap_write_lock(mm);
+	vm_flags_set(vma, VM_HUGEPAGE);
+	mmap_write_unlock(mm);
 	for (i = 0; i < ARRAY_SIZE(phys); i++) {
 		pmd_t *pmd;
 
@@ -14722,6 +14725,9 @@ static void user4k_block_mprotect(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, mapped, TEST_VA);
 	vma = test_vma_lookup(mm, TEST_VA);
 	KUNIT_ASSERT_NOT_NULL(test, vma);
+	mmap_write_lock(mm);
+	vm_flags_set(vma, VM_HUGEPAGE);
+	mmap_write_unlock(mm);
 	block_fault(test, vma, TEST_VA);
 	block_fault(test, vma, TEST_VA + SZ_2M);
 
@@ -14792,6 +14798,9 @@ static void user4k_block_prefault(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, vma);
 	mm = vma->vm_mm;
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+	mmap_write_lock(mm);
+	vm_flags_set(vma, VM_HUGEPAGE);
+	mmap_write_unlock(mm);
 	kthread_use_mm(mm);
 	mmap_read_lock(mm);
 	ret = faultin_page_range(mm, TEST_VA, TEST_VA + SZ_2M, true, &locked);
@@ -14817,6 +14826,9 @@ static void user4k_block_fork(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, child);
 	KUNIT_ASSERT_NOT_NULL(test, vma);
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+	mmap_write_lock(vma->vm_mm);
+	vm_flags_set(vma, VM_HUGEPAGE);
+	mmap_write_unlock(vma->vm_mm);
 	block_fault(test, vma, tail);
 	uprobe_start_dup_mmap();
 	err = dup_mmap(child, vma->vm_mm);
@@ -14849,6 +14861,9 @@ static void user4k_block_reclaim(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, vma);
 	mm = vma->vm_mm;
 	KUNIT_ASSERT_TRUE(test, contpte_anon_set_orders(test, BIT(get_order(SZ_2M)), 0));
+	mmap_write_lock(mm);
+	vm_flags_set(vma, VM_HUGEPAGE);
+	mmap_write_unlock(mm);
 	block_fault(test, vma, TEST_VA);
 	got = get_user_fragments_remote(mm, tail, SZ_4K, 0, &frag, 1);
 	KUNIT_ASSERT_EQ(test, got, 1L);
@@ -14857,6 +14872,12 @@ static void user4k_block_reclaim(struct kunit *test)
 
 	block_fault(test, vma, TEST_VA + SZ_2M);
 	folio = pmd_folio(*mm_find_pmd(mm, TEST_VA + SZ_2M));
+	/* Mark all 512 4K slots non-zero so split retains them instead of zero-paging. */
+	for (unsigned int s = 0; s < SZ_2M / SZ_4K; s++) {
+		u8 *p = folio_address(folio) + s * SZ_4K;
+
+		p[0] = (u8)((s & 0x7f) | 0x80);
+	}
 	folio_get(folio);
 	lru_add_drain_all();
 	folio_lock(folio);
