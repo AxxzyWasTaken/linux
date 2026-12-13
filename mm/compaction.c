@@ -13,6 +13,7 @@
 #include <linux/migrate.h>
 #include <linux/compaction.h>
 #include <linux/mm_inline.h>
+#include <linux/mm_subpage.h>
 #include <linux/sched/signal.h>
 #include <linux/backing-dev.h>
 #include <linux/sysctl.h>
@@ -1112,6 +1113,23 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 		/* Only take pages on LRU: a check now makes later tests safe */
 		if (!folio_test_lru(folio))
 			goto isolate_fail_put;
+
+		/*
+		 * Avoid isolating intact user4k 2 MiB subpage PMD folios during
+		 * async compaction: migrate_pages_batch() refuses to split them
+		 * under MIGRATE_ASYNC, so skipping here avoids nr_failed
+		 * inflation and premature compaction deferral.
+		 */
+		if ((mode & ISOLATE_ASYNC_MIGRATE) && !cc->alloc_contig &&
+		    folio_test_large(folio) &&
+		    mm_subpage_folio_has_pmd_block(folio)) {
+			unsigned long skip = folio_nr_pages(folio) -
+					     folio_page_idx(folio, page) - 1;
+
+			low_pfn += skip;
+			nr_scanned += skip;
+			goto isolate_fail_put;
+		}
 
 		is_unevictable = folio_test_unevictable(folio);
 

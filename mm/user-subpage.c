@@ -1811,7 +1811,28 @@ undo:
 void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table)
 {
 	VM_WARN_ON_ONCE(!first->pool->closed || first->pool->pte_fragment);
-	first->pool->pte_fragment = table;
+	WRITE_ONCE(first->pool->pte_fragment, table);
+}
+
+bool mm_subpage_folio_has_pmd_block(const struct folio *folio)
+{
+	struct page_ext *ext;
+	struct mm_subpage_ext *subext;
+	struct mm_subpage_owner *owner;
+	bool has_block = false;
+
+	if (!arch_mm_alt_granule_enabled() || !folio_test_large(folio) ||
+	    !folio_test_anon(folio))
+		return false;
+	ext = subpage_ext_get(&folio->page);
+	if (!ext)
+		return false;
+	subext = page_ext_data(ext, &mm_subpage_ext_ops);
+	owner = rcu_dereference(subext->owner);
+	if (owner && READ_ONCE(owner->pool->pte_fragment))
+		has_block = true;
+	page_ext_put(ext);
+	return has_block;
 }
 
 bool mm_subpage_folio_can_refold(struct folio *folio)
@@ -1862,7 +1883,7 @@ int mm_subpage_refold_deposit(struct folio *folio, pgtable_t table)
 		if (!owner->detached && !owner->migrating &&
 		    pool->closed && !pool->pte_fragment &&
 		    pool->backing_pages == folio_nr_pages(folio)) {
-			pool->pte_fragment = table;
+			WRITE_ONCE(pool->pte_fragment, table);
 			ret = 0;
 		}
 		spin_unlock_irqrestore(&pool->lock, flags);
@@ -1897,7 +1918,7 @@ void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	owner = rcu_dereference(subext->owner);
 	table = owner->pool->pte_fragment;
 	VM_WARN_ON_ONCE(!table);
-	owner->pool->pte_fragment = NULL;
+	WRITE_ONCE(owner->pool->pte_fragment, NULL);
 	page_ext_put(ext);
 
 	/* Present-invalid keeps racing faults from installing a new table. */

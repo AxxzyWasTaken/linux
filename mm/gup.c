@@ -3440,6 +3440,141 @@ long pin_user_pages_remote(struct mm_struct *mm,
 EXPORT_SYMBOL(pin_user_pages_remote);
 
 #ifdef CONFIG_MM_SUBPAGE
+#ifdef CONFIG_MM_SUBPAGE_PMD
+/*
+ * Follow a user4k 2 MiB L2 block without demoting it to L3 PTEs.
+ * Returns: 1 acquired, 0 fault required, -EAGAIN demote and retry via PTEs,
+ * or another negative errno.
+ */
+static int follow_subpage_pmd_fragment(struct vm_area_struct *vma,
+				       unsigned long addr, pmd_t *pmd,
+				       unsigned int flags,
+				       struct user_page_fragment *fragment)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct mm_subpage *slot = NULL;
+	struct folio *folio;
+	struct page *page;
+	spinlock_t *ptl;
+	phys_addr_t phys;
+	pmd_t entry;
+	bool pinned = false;
+	int ret = 0;
+
+	/* Fast lockless path for prefaults with no escaping reference. */
+	if (!(flags & (FOLL_GET | FOLL_PIN))) {
+		entry = pmdp_get_lockless(pmd);
+		if (pmd_trans_huge(entry) && pmd_young(entry) &&
+		    pmd_access_permitted(entry, flags & FOLL_WRITE))
+			return 1;
+	}
+
+	ptl = pmd_lock(mm, pmd);
+	entry = pmdp_get(pmd);
+	if (!pmd_trans_huge(entry)) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+	if (!pmd_present(entry) ||
+	    (pmd_protnone(entry) && !gup_can_follow_protnone(vma, flags)))
+		goto out_unlock;
+
+	if ((flags & FOLL_WRITE) && !pmd_write(entry)) {
+		bool force = (flags & FOLL_FORCE) &&
+			!(vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_WRITE)) &&
+			(vma->vm_flags & VM_MAYWRITE) &&
+			!pmd_needs_soft_dirty_wp(vma, entry) &&
+			!userfaultfd_huge_pmd_wp(vma, entry);
+
+		if (!force)
+			goto out_unlock;
+	}
+	if (!(flags & FOLL_FORCE) &&
+	    !pmd_access_permitted(entry, !!(flags & FOLL_WRITE)))
+		goto out_unlock;
+
+	if (!(flags & (FOLL_GET | FOLL_PIN))) {
+		if (!pmd_young(entry) && (flags & FOLL_TOUCH))
+			goto out_unlock;
+		ret = 1;
+		goto out_unlock;
+	}
+
+	phys = PFN_PHYS(pmd_pfn_mm(mm, entry)) +
+	       ((addr & ~pmd_mask_mm(mm)) & mm_page_mask(mm));
+	page = vm_normal_page_pmd(vma, addr & pmd_mask_mm(mm), entry);
+	if (unlikely(!page)) {
+		ret = -EFAULT;
+		goto out_unlock;
+	}
+	folio = page_folio(page);
+	if (unlikely(!folio_test_anon(folio) || folio_test_ksm(folio))) {
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+	if ((flags & FOLL_LONGTERM) && !folio_is_longterm_pinnable(folio)) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+	slot = mm_subpage_get_from_phys(phys);
+	if (!slot) {
+		ret = -EFAULT;
+		goto out_unlock;
+	}
+	if ((flags & FOLL_WRITE) && !pmd_write(entry) &&
+	    !mm_subpage_is_exclusive(slot))
+		goto out_unlock;
+	if ((flags & FOLL_PIN) && !mm_subpage_is_exclusive(slot)) {
+		ret = flags & FOLL_WRITE ? 0 : -EMLINK;
+		goto out_unlock;
+	}
+	if (flags & FOLL_PIN) {
+		ret = mm_subpage_pin(slot);
+		if (ret) {
+			if (ret == -EAGAIN)
+				ret = 0;
+			goto out_unlock;
+		}
+		pinned = true;
+	}
+	if (flags & FOLL_WRITE)
+		mm_subpage_cancel_lazyfree(slot);
+	ret = flags & FOLL_PIN ? arch_make_folio_accessible(folio) : 0;
+	if (ret)
+		goto out_unlock;
+	if ((flags & FOLL_TOUCH) && (flags & FOLL_WRITE) &&
+	    !pmd_dirty(entry) && !folio_test_dirty(folio))
+		folio_mark_dirty(folio);
+	folio_mark_accessed(folio);
+	flush_anon_page(vma, pfn_to_page(PHYS_PFN(phys)), addr);
+	flush_dcache_folio(folio);
+	fragment->folio = folio;
+	fragment->subpage = slot;
+	fragment->pinned = pinned;
+	if (flags & FOLL_GET)
+		slot = NULL; /* Returned record consumes the lookup reference. */
+	pinned = false;
+	fragment->offset = phys - PFN_PHYS(folio_pfn(folio)) +
+		(addr & (mm_user_fragment_size(mm) - 1));
+	ret = 1;
+out_unlock:
+	spin_unlock(ptl);
+	if (pinned)
+		mm_subpage_unpin(slot);
+	if (slot)
+		mm_subpage_put(slot);
+	return ret;
+}
+#else
+static inline int follow_subpage_pmd_fragment(struct vm_area_struct *vma,
+					      unsigned long addr, pmd_t *pmd,
+					      unsigned int flags,
+					      struct user_page_fragment *fragment)
+{
+	return -EAGAIN;
+}
+#endif
+
 /* 1: acquired, 0: fault required, -EMLINK: read pin needs private backing. */
 static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long addr,
 		unsigned int flags, struct user_page_fragment *fragment)
@@ -3471,13 +3606,13 @@ static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long add
 	pmd = pmd_offset_mm(mm, pud, addr);
 	if (pmd_none(*pmd))
 		return PTR_ERR_OR_ZERO(no_page_table(vma, flags, addr));
-	/* A prefault needs no fragment reference. Keep a usable block intact. */
-	if (subpage_pmd_mm(mm) && !(flags & (FOLL_GET | FOLL_PIN))) {
-		pmd_t entry = pmdp_get_lockless(pmd);
-
-		if (pmd_trans_huge(entry) && pmd_young(entry) &&
-		    pmd_access_permitted(entry, flags & FOLL_WRITE))
-			return 1;
+	if (subpage_pmd_mm(mm) && pmd_trans_huge(pmdp_get_lockless(pmd))) {
+		ret = follow_subpage_pmd_fragment(vma, addr, pmd, flags,
+						  fragment);
+		if (ret != -EAGAIN)
+			return ret;
+		if (pmd_none(*pmd))
+			return PTR_ERR_OR_ZERO(no_page_table(vma, flags, addr));
 	}
 	split_subpage_pmd(vma, pmd, addr);
 	if (pmd_leaf(*pmd) || pmd_bad(*pmd))

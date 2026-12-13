@@ -203,6 +203,10 @@ static int swapin_walk_pmd_entry(pmd_t *pmd, unsigned long start,
 	spinlock_t *ptl;
 	unsigned long addr;
 
+	if (subpage_pmd_mm(vma->vm_mm) &&
+	    pmd_trans_huge(pmdp_get_lockless(pmd)))
+		return 0;
+
 	for (addr = start; addr < end; addr += mm_page_size(vma->vm_mm)) {
 		pte_t pte;
 		softleaf_t entry;
@@ -238,6 +242,7 @@ static int swapin_walk_pmd_entry(pmd_t *pmd, unsigned long start,
 
 static const struct mm_walk_ops swapin_walk_ops = {
 	.pmd_entry		= swapin_walk_pmd_entry,
+	.handles_subpage_pmd	= true,
 	.walk_lock		= PGWALK_RDLOCK,
 };
 
@@ -1351,6 +1356,7 @@ static long madvise_guard_remove(struct madvise_behavior *madv_behavior)
 		.pud_entry = guard_remove_pud_entry,
 		.pmd_entry = guard_remove_pmd_entry,
 		.pte_entry = guard_remove_pte_entry,
+		.handles_subpage_pmd = true,
 		.walk_lock = get_walk_lock(madv_behavior->lock_mode),
 	};
 

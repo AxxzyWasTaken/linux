@@ -969,7 +969,8 @@ static bool folio_referenced_one(struct folio *folio,
 {
 	unsigned long address = rmap.address;
 	struct folio_referenced_arg *pra = arg;
-	DEFINE_FOLIO_RMAP_WALK(pvmw, folio, vma, rmap, 0);
+	DEFINE_FOLIO_RMAP_WALK(pvmw, folio, vma, rmap,
+			       subpage_pmd_mm(vma->vm_mm) ? PVMW_ALLOW_SUBPAGE_PMD : 0);
 	int ptes = 0, referenced = 0;
 	unsigned int nr;
 
@@ -978,8 +979,10 @@ static bool folio_referenced_one(struct folio *folio,
 		nr = 1;
 
 		if (vma_test(vma, VMA_LOCKED_BIT)) {
-			ptes++;
-			pra->mapcount -= pvmw.pte ? mm_pte_native_pages(vma->vm_mm) : 1;
+			if (!pvmw.pte && subpage_pmd_mm(vma->vm_mm))
+				nr = pmd_size_mm(vma->vm_mm) >> mm_page_shift(vma->vm_mm);
+			ptes += nr;
+			pra->mapcount -= nr * (pvmw.pte ? mm_pte_native_pages(vma->vm_mm) : 1);
 
 			/* Only mlock fully mapped pages */
 			if (pvmw.pte && ptes != (folio_test_large(folio) ?
@@ -1043,6 +1046,15 @@ static bool folio_referenced_one(struct folio *folio,
 		} else if (pvmw.pte) {
 			if (clear_flush_young_ptes_notify(vma, address, pvmw.pte, nr))
 				referenced++;
+		} else if (subpage_pmd_mm(vma->vm_mm)) {
+			unsigned long haddr = address & pmd_mask_mm(vma->vm_mm);
+			unsigned long size = pmd_size_mm(vma->vm_mm);
+
+			if (pmdp_test_and_clear_young_notify(vma, haddr, pvmw.pmd)) {
+				flush_subpage_pmd_tlb_young(vma, haddr);
+				referenced++;
+			}
+			nr = size >> mm_page_shift(vma->vm_mm);
 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
 			if (pmdp_clear_flush_young_notify(vma, address,
 						pvmw.pmd))
@@ -1064,8 +1076,10 @@ static bool folio_referenced_one(struct folio *folio,
 		}
 
 		/* Skip the batched PTEs */
-		pvmw.pte += nr - 1;
-		pvmw.address += (nr - 1) * mm_page_size(vma->vm_mm);
+		if (pvmw.pte) {
+			pvmw.pte += nr - 1;
+			pvmw.address += (nr - 1) * mm_page_size(vma->vm_mm);
+		}
 	}
 
 	if (referenced)

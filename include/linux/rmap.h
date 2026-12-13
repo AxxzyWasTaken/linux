@@ -879,6 +879,8 @@ struct page *make_device_exclusive(struct mm_struct *mm, unsigned long addr,
 #define PVMW_MIGRATION		(1 << 1)
 /* Match one present subpage PTE at address, including its physical offset. */
 #define PVMW_SUBPAGE		(1 << 2)
+/* Caller can handle a user4k subpage PMD block directly without demoting it. */
+#define PVMW_ALLOW_SUBPAGE_PMD	(1 << 3)
 
 /* Result flags */
 

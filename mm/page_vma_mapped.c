@@ -157,7 +157,9 @@ static bool check_pte(struct page_vma_mapped_walk *pvmw, unsigned long pte_nr)
 /* Returns true if the two ranges overlap.  Careful to not overflow. */
 static bool check_pmd(unsigned long pfn, struct page_vma_mapped_walk *pvmw)
 {
-	if ((pfn + HPAGE_PMD_NR - 1) < pvmw->pfn)
+	unsigned long nr = pmd_size_mm(pvmw->vma->vm_mm) >> PAGE_SHIFT;
+
+	if ((pfn + nr - 1) < pvmw->pfn)
 		return false;
 	if (pfn > pvmw->pfn + pvmw->nr_pages - 1)
 		return false;
@@ -280,49 +282,67 @@ restart:
 		    (pmd_trans_huge(pmde) || pmd_is_migration_entry(pmde) ||
 		    pmd_is_device_private_entry(pmde))) {
 			if (subpage_pmd_mm(mm) && pmd_trans_huge(pmde)) {
-				split_subpage_pmd(vma, pvmw->pmd, pvmw->address);
-				goto restart;
-			}
-			if (mm_page_size(mm) != PAGE_SIZE)
-				return not_found(pvmw);
-			pvmw->ptl = pmd_lock(mm, pvmw->pmd);
-			pmde = *pvmw->pmd;
-			if (pmd_is_migration_entry(pmde)) {
-				softleaf_t entry;
+				if (!(pvmw->flags & PVMW_ALLOW_SUBPAGE_PMD) ||
+				    (pvmw->flags & (PVMW_SUBPAGE | PVMW_MIGRATION))) {
+					split_subpage_pmd(vma, pvmw->pmd, pvmw->address);
+					goto restart;
+				}
+				pvmw->ptl = pmd_lock(mm, pvmw->pmd);
+				pmde = pmdp_get(pvmw->pmd);
+				if (likely(pmd_trans_huge(pmde))) {
+					if (!check_pmd(pmd_pfn_mm(mm, pmde), pvmw))
+						return not_found(pvmw);
+					return true;
+				}
+				if (!pmd_present(pmde))
+					return not_found(pvmw);
+				/* Subpage block was demoted under us: walk PTEs. */
+				spin_unlock(pvmw->ptl);
+				pvmw->ptl = NULL;
+			} else {
+				if (mm_page_size(mm) != PAGE_SIZE)
+					return not_found(pvmw);
+				pvmw->ptl = pmd_lock(mm, pvmw->pmd);
+				pmde = *pvmw->pmd;
+				if (pmd_is_migration_entry(pmde)) {
+					softleaf_t entry;
 
-				if (!(pvmw->flags & PVMW_MIGRATION))
-					return not_found(pvmw);
-				entry = softleaf_from_pmd(pmde);
-				if (!check_pmd(softleaf_to_pfn(entry), pvmw))
-					return not_found(pvmw);
-				return true;
-			} else if (pmd_is_device_private_entry(pmde)) {
-				softleaf_t entry;
+					if (!(pvmw->flags & PVMW_MIGRATION))
+						return not_found(pvmw);
+					entry = softleaf_from_pmd(pmde);
+					if (!check_pmd(softleaf_to_pfn(entry), pvmw))
+						return not_found(pvmw);
+					return true;
+				} else if (pmd_is_device_private_entry(pmde)) {
+					softleaf_t entry;
 
-				if (pvmw->flags & PVMW_MIGRATION)
+					if (pvmw->flags & PVMW_MIGRATION)
+						return not_found(pvmw);
+					entry = softleaf_from_pmd(pmde);
+					if (!check_pmd(softleaf_to_pfn(entry), pvmw))
+						return not_found(pvmw);
+					return true;
+				} else if (!pmd_present(pmde)) {
 					return not_found(pvmw);
-				entry = softleaf_from_pmd(pmde);
-				if (!check_pmd(softleaf_to_pfn(entry), pvmw))
-					return not_found(pvmw);
-				return true;
-			} else if (!pmd_present(pmde)) {
-				return not_found(pvmw);
+				}
+				if (likely(pmd_trans_huge(pmde))) {
+					if (pvmw->flags & PVMW_MIGRATION)
+						return not_found(pvmw);
+					if (!check_pmd(pmd_pfn(pmde), pvmw))
+						return not_found(pvmw);
+					return true;
+				}
+				/* THP/device-private pmd was split under us: handle on pte level */
+				spin_unlock(pvmw->ptl);
+				pvmw->ptl = NULL;
 			}
-			if (likely(pmd_trans_huge(pmde))) {
-				if (pvmw->flags & PVMW_MIGRATION)
-					return not_found(pvmw);
-				if (!check_pmd(pmd_pfn(pmde), pvmw))
-					return not_found(pvmw);
-				return true;
-			}
-			/* THP/device-private pmd was split under us: handle on pte level */
-			spin_unlock(pvmw->ptl);
-			pvmw->ptl = NULL;
 		} else if (!pmd_present(pmde)) {
 			if ((pvmw->flags & PVMW_SYNC) &&
-			    thp_vma_suitable_order(vma, pvmw->address,
-						   PMD_ORDER) &&
-			    (pvmw->nr_pages >= HPAGE_PMD_NR))
+			    ((subpage_pmd_mm(mm) &&
+			      (pvmw->nr_pages >= (pmd_size_mm(mm) >> PAGE_SHIFT))) ||
+			     (thp_vma_suitable_order(vma, pvmw->address,
+						     PMD_ORDER) &&
+			      (pvmw->nr_pages >= HPAGE_PMD_NR))))
 				sync_with_folio_pmd_zap(mm, pvmw->pmd);
 
 			step_forward(pvmw, pmd_size_mm(mm));

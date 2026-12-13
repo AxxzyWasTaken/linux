@@ -1351,6 +1351,15 @@ static inline pmd_t pmdp_collapse_flush_subpage(struct vm_area_struct *vma,
 	return pmd;
 }
 
+static inline void flush_subpage_pmd_tlb_young(struct vm_area_struct *vma,
+					       unsigned long addr)
+{
+	unsigned long size = pmd_size_mm(vma->vm_mm);
+
+	__flush_tlb_range(vma, addr, addr + size, size, 2,
+			  TLBF_NOWALKCACHE | TLBF_NOSYNC);
+}
+
 static inline void sync_subpage_pmd_table_all(struct mm_struct *mm,
 					      pte_t *table, pmd_t pmd)
 {

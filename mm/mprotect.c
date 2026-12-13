@@ -580,6 +580,83 @@ pgtable_populate_needed(struct vm_area_struct *vma, unsigned long cp_flags)
 		err;							\
 	})
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+static int change_subpage_pmd(struct mmu_gather *tlb,
+			      struct vm_area_struct *vma, pmd_t *pmd,
+			      unsigned long addr, pgprot_t newprot,
+			      unsigned long cp_flags)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long size = pmd_size_mm(mm);
+	pmd_t oldpmd, entry;
+	spinlock_t *ptl;
+	int ret = 0;
+
+	if (cp_flags & (MM_CP_PROT_NUMA | MM_CP_UFFD_WP | MM_CP_UFFD_RWP |
+			MM_CP_UFFD_WP_RESOLVE | MM_CP_UFFD_RWP_RESOLVE))
+		return 0;
+
+	ptl = pmd_lock(mm, pmd);
+	oldpmd = pmdp_get(pmd);
+	if (!pmd_trans_huge(oldpmd))
+		goto unlock;
+
+	entry = pmd_modify(oldpmd, newprot);
+	if (pmd_protnone(oldpmd) || pmd_protnone(entry) || !pmd_valid(entry))
+		goto unlock;
+
+	/*
+	 * Break-before-make with present-invalid keeps concurrent faults from
+	 * installing a new table while capturing hardware AF/DBM updates.
+	 */
+	oldpmd = __pmd(xchg_relaxed(&pmd_val(*pmd), pmd_val(pmd_mkinvalid(oldpmd))));
+	flush_pmd_tlb_range(vma, addr, addr + size);
+
+	entry = pmd_modify(oldpmd, newprot);
+	if ((cp_flags & MM_CP_TRY_CHANGE_WRITABLE) && !pmd_write(entry) &&
+	    (vma->vm_flags & VM_WRITE) && !pmd_needs_soft_dirty_wp(vma, entry) &&
+	    !userfaultfd_huge_pmd_wp(vma, entry)) {
+		struct mm_subpage *slot;
+
+		/*
+		 * Subpage 2 MiB blocks are never shared across fork(); verify
+		 * first-slot exclusivity before restoring write permission.
+		 */
+		slot = mm_subpage_get_from_phys(PFN_PHYS(pmd_pfn_mm(mm, oldpmd)));
+		if (likely(slot)) {
+			bool exclusive = mm_subpage_is_exclusive(slot);
+
+			VM_WARN_ON_ONCE(!exclusive);
+			if (exclusive) {
+				entry = pmd_mkwrite(entry, vma);
+				if (pmd_dirty(entry))
+					entry = pmd_mkdirty(entry);
+			}
+			mm_subpage_put(slot);
+		}
+	}
+
+	/*
+	 * set_subpage_pmd_at() syncs icache and tags for the 128 native pages
+	 * (needed when gaining VM_EXEC). The deposited L3 table is synced
+	 * lazily on demotion in __split_subpage_pmd().
+	 */
+	set_subpage_pmd_at(mm, addr, pmd, entry);
+	ret = size >> mm_page_shift(mm);
+unlock:
+	spin_unlock(ptl);
+	return ret;
+}
+#else
+static inline int change_subpage_pmd(struct mmu_gather *tlb,
+				     struct vm_area_struct *vma, pmd_t *pmd,
+				     unsigned long addr, pgprot_t newprot,
+				     unsigned long cp_flags)
+{
+	return 0;
+}
+#endif
+
 static inline long change_pmd_range(struct mmu_gather *tlb,
 		struct vm_area_struct *vma, pud_t *pud, unsigned long addr,
 		unsigned long end, pgprot_t newprot, unsigned long cp_flags)
@@ -606,7 +683,35 @@ again:
 			goto next;
 
 		_pmd = pmdp_get_lockless(pmd);
-		if (pmd_is_huge(_pmd)) {
+		if (unlikely(subpage_pmd_mm(vma->vm_mm)) &&
+		    pmd_trans_huge(_pmd)) {
+			if ((next - addr != pmd_size_mm(vma->vm_mm)) ||
+			    pgtable_split_needed(vma, cp_flags)) {
+				split_subpage_pmd(vma, pmd, addr);
+				ret = change_pmd_prepare(vma, pmd, cp_flags);
+				if (ret) {
+					pages = ret;
+					break;
+				}
+			} else {
+				ret = change_subpage_pmd(tlb, vma, pmd, addr,
+							 newprot, cp_flags);
+				if (ret) {
+					if (ret > 1) {
+						pages += ret;
+						nr_huge_updates++;
+					}
+					goto next;
+				}
+				split_subpage_pmd(vma, pmd, addr);
+				ret = change_pmd_prepare(vma, pmd, cp_flags);
+				if (ret) {
+					pages = ret;
+					break;
+				}
+			}
+			/* The subpage PMD was demoted; continue at PTE level. */
+		} else if (pmd_is_huge(_pmd)) {
 			if ((next - addr != HPAGE_PMD_SIZE) ||
 			    pgtable_split_needed(vma, cp_flags)) {
 				__split_huge_pmd(vma, pmd, addr, false);

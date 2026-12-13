@@ -24,6 +24,7 @@
 #include <linux/minmax.h>
 #include <linux/overflow.h>
 #include <linux/buildid.h>
+#include <kunit/visibility.h>
 
 #include <asm/elf.h>
 #include <asm/tlb.h>
@@ -2355,6 +2356,43 @@ populate_pagemap:
 }
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+static int pagemap_pmd_range_subpage(pmd_t entry, unsigned long addr,
+				     unsigned long end,
+				     struct vm_area_struct *vma,
+				     struct pagemapread *pm)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long page_size = mm_page_size(mm);
+	unsigned int page_shift = mm_page_shift(mm);
+	u64 flags = PM_PRESENT | PM_MMAP_EXCLUSIVE;
+	u64 frame = 0;
+	int err = 0;
+
+	if ((vma->vm_flags & VM_SOFTDIRTY) || pmd_soft_dirty(entry))
+		flags |= PM_SOFT_DIRTY;
+	if (pmd_uffd(entry))
+		flags |= PM_UFFD_WP;
+	if (pm->show_pfn) {
+		phys_addr_t phys = PFN_PHYS(pmd_pfn_mm(mm, entry)) +
+				   (addr & ~pmd_mask_mm(mm));
+
+		frame = phys >> page_shift;
+	}
+
+	for (; addr < end; addr += page_size) {
+		pagemap_entry_t pme = make_pme(frame, flags);
+
+		err = add_to_pagemap(&pme, pm);
+		if (err)
+			break;
+		if (pm->show_pfn)
+			frame++;
+	}
+	return err;
+}
+#endif
+
 static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 			     struct mm_walk *walk)
 {
@@ -2363,6 +2401,25 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 	spinlock_t *ptl;
 	pte_t *pte, *orig_pte;
 	int err = 0;
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	if (subpage_pmd_mm(walk->mm) &&
+	    pmd_trans_huge(pmdp_get_lockless(pmdp))) {
+		pmd_t entry;
+
+		ptl = pmd_lock(walk->mm, pmdp);
+		entry = pmdp_get(pmdp);
+		if (!pmd_trans_huge(entry)) {
+			spin_unlock(ptl);
+			walk->action = ACTION_AGAIN;
+			return 0;
+		}
+		err = pagemap_pmd_range_subpage(entry, addr, end, vma, pm);
+		spin_unlock(ptl);
+		cond_resched();
+		return err;
+	}
+#endif
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	ptl = pmd_trans_huge_lock(pmdp, vma);
@@ -2456,10 +2513,11 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 #endif /* HUGETLB_PAGE */
 
 static const struct mm_walk_ops pagemap_ops = {
-	.pmd_entry	= pagemap_pmd_range,
-	.pte_hole	= pagemap_pte_hole,
-	.hugetlb_entry	= pagemap_hugetlb_range,
-	.walk_lock	= PGWALK_RDLOCK,
+	.pmd_entry		= pagemap_pmd_range,
+	.handles_subpage_pmd	= true,
+	.pte_hole		= pagemap_pte_hole,
+	.hugetlb_entry		= pagemap_hugetlb_range,
+	.walk_lock		= PGWALK_RDLOCK,
 };
 
 /*
@@ -3023,6 +3081,35 @@ static int pagemap_scan_thp_entry(pmd_t *pmd, unsigned long start,
 	spinlock_t *ptl;
 	int ret = 0;
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	if (subpage_pmd_mm(vma->vm_mm) &&
+	    pmd_trans_huge(pmdp_get_lockless(pmd))) {
+		pmd_t entry;
+
+		ptl = pmd_lock(vma->vm_mm, pmd);
+		entry = pmdp_get(pmd);
+		if (!pmd_trans_huge(entry)) {
+			spin_unlock(ptl);
+			return -ENOENT;
+		}
+		categories = p->cur_vma_category |
+			     pagemap_thp_category(p, vma, start, entry);
+		if (!pagemap_scan_is_interesting_page(categories, p)) {
+			spin_unlock(ptl);
+			return 0;
+		}
+		if ((p->arg.flags & PM_SCAN_WP_MATCHING) &&
+		    (categories & PAGE_IS_WRITTEN)) {
+			spin_unlock(ptl);
+			split_huge_pmd(vma, pmd, start);
+			return -ENOENT;
+		}
+		ret = pagemap_scan_output(categories, p, start, &end);
+		spin_unlock(ptl);
+		return ret;
+	}
+#endif
+
 	ptl = pmd_trans_huge_lock(pmd, vma);
 	if (!ptl)
 		return -ENOENT;
@@ -3325,6 +3412,7 @@ static int pagemap_scan_pte_hole(unsigned long addr, unsigned long end,
 static const struct mm_walk_ops pagemap_scan_ops = {
 	.test_walk = pagemap_scan_test_walk,
 	.pmd_entry = pagemap_scan_pmd_entry,
+	.handles_subpage_pmd = true,
 	.pte_hole = pagemap_scan_pte_hole,
 	.hugetlb_entry = pagemap_scan_hugetlb_entry,
 };
@@ -3517,6 +3605,46 @@ static long do_pagemap_cmd(struct file *file, unsigned int cmd,
 		return -EINVAL;
 	}
 }
+
+#if IS_ENABLED(CONFIG_KUNIT)
+int pagemap_read_entry_kunit(struct mm_struct *mm, unsigned long addr, u64 *out)
+{
+	pagemap_entry_t entry = { .pme = 0 };
+	struct pagemapread pm = {
+		.pos = 0,
+		.len = 1,
+		.buffer = &entry,
+		.show_pfn = true,
+	};
+	int ret;
+
+	mmap_read_lock(mm);
+	ret = walk_page_range(mm, addr, addr + mm_page_size(mm), &pagemap_ops, &pm);
+	mmap_read_unlock(mm);
+	if (ret < 0)
+		return ret;
+	if (pm.pos != 1)
+		return -ENOENT;
+	*out = entry.pme;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(pagemap_read_entry_kunit);
+
+int smaps_vma_anon_thp_kunit(struct vm_area_struct *vma, unsigned long *anon_thp)
+{
+	struct mem_size_stats mss = {};
+	int ret;
+
+	mmap_read_lock(vma->vm_mm);
+	ret = walk_page_vma(vma, &smaps_walk_ops, &mss);
+	mmap_read_unlock(vma->vm_mm);
+	if (ret)
+		return ret;
+	*anon_thp = mss.anonymous_thp;
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(smaps_vma_anon_thp_kunit);
+#endif
 
 const struct file_operations proc_pagemap_operations = {
 	.llseek		= mem_lseek, /* borrow this */

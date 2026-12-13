@@ -1977,6 +1977,19 @@ static int migrate_pages_batch(struct list_head *from,
 			}
 
 			/*
+			 * Do not shatter intact user4k 2 MiB subpage PMD folios
+			 * during async compaction: leave them intact on LRU.
+			 */
+			if (mode == MIGRATE_ASYNC && reason == MR_COMPACTION &&
+			    is_large && mm_subpage_folio_has_pmd_block(folio)) {
+				nr_failed++;
+				stats->nr_thp_failed += is_thp;
+				stats->nr_failed_pages += nr_pages;
+				list_move_tail(&folio->lru, ret_folios);
+				continue;
+			}
+
+			/*
 			 * Large folio migration might be unsupported or
 			 * the allocation might be failed so we should retry
 			 * on the same folio with the large folio split

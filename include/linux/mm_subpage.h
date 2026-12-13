@@ -187,6 +187,28 @@ static inline bool mm_subpage_page_migrating(struct page *page)
 static inline void mm_subpage_migrate_finish(struct folio *folio) { }
 #endif
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+static inline bool subpage_pmd_mm(const struct mm_struct *mm)
+{
+	return mm_page_size(mm) == MM_SUBPAGE_SIZE;
+}
+bool mm_subpage_folio_has_pmd_block(const struct folio *folio);
+#else
+static inline bool subpage_pmd_mm(const struct mm_struct *mm)
+{
+	return false;
+}
+static inline bool mm_subpage_folio_has_pmd_block(const struct folio *folio)
+{
+	return false;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_KUNIT) && defined(CONFIG_PROC_PAGE_MONITOR)
+int pagemap_read_entry_kunit(struct mm_struct *mm, unsigned long addr, u64 *out);
+int smaps_vma_anon_thp_kunit(struct vm_area_struct *vma, unsigned long *anon_thp);
+#endif
+
 /*
  * get() requires a live reference. A mapping reference must not be put until
  * its PTE is removed and TLB invalidation completes. Every pin/alias holds
