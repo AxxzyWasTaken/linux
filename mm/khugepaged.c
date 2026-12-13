@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <kunit/visibility.h>
 #include <linux/mm.h>
+#include <linux/mm_subpage.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/mmu_notifier.h>
@@ -29,6 +31,7 @@
 #include "internal.h"
 #include "page_alloc.h"
 #include "mm_slot.h"
+#include "user-subpage-internal.h"
 
 enum scan_result {
 	SCAN_FAIL,
@@ -570,8 +573,10 @@ static unsigned long collapse_possible_orders(struct vm_area_struct *vma,
 {
 	unsigned long orders;
 
-	/* If khugepaged is scanning an anonymous vma, allow mTHP collapse */
-	if ((tva_flags == TVA_KHUGEPAGED) && vma_is_anonymous(vma))
+	if (subpage_pmd_mm(vma->vm_mm))
+		orders = BIT(get_order(SZ_2M));
+	else if ((tva_flags == TVA_KHUGEPAGED) && vma_is_anonymous(vma))
+		/* If khugepaged is scanning an anonymous vma, allow mTHP collapse */
 		orders = THP_ORDERS_ALL_ANON;
 	else
 		orders = BIT(HPAGE_PMD_ORDER);
@@ -1083,7 +1088,8 @@ static enum scan_result hugepage_vma_revalidate(struct mm_struct *mm, unsigned l
 	 * ensure its not shared by another VMA. We'd need to lock all VMAs in
 	 * the PMD range to support this.
 	 */
-	if (!thp_vma_suitable_order(vma, address, PMD_ORDER))
+	if (!thp_vma_suitable_order(vma, address,
+				    subpage_pmd_mm(mm) ? get_order(SZ_2M) : PMD_ORDER))
 		return SCAN_ADDRESS_RANGE;
 	if (!thp_vma_allowable_orders(vma, vma->vm_flags, type, BIT(order)))
 		return SCAN_VMA_CHECK;
@@ -1788,6 +1794,745 @@ out:
 				     none_or_zero, result, unmapped);
 	return result;
 }
+
+#ifdef CONFIG_MM_SUBPAGE_PMD
+static unsigned int subpage_pmd_max_none(struct collapse_control *cc,
+					 struct vm_area_struct *vma)
+{
+	const unsigned int slots = SZ_2M / SZ_4K;
+	unsigned int max_none;
+
+	if (vma && userfaultfd_armed(vma))
+		return 0;
+	if (!cc->is_khugepaged)
+		return slots - 1;
+	/*
+	 * Require >= 448/512 (87.5%) occupied 4 KiB slots (<= 256 KiB fill)
+	 * by default so sparse Wine/FEX anonymous VMAs do not inflate RSS.
+	 */
+	max_none = 64;
+	if (khugepaged_max_ptes_none < KHUGEPAGED_MAX_PTES_LIMIT) {
+		unsigned int scaled = mult_frac(khugepaged_max_ptes_none,
+						slots, HPAGE_PMD_NR);
+
+		if (scaled < max_none)
+			max_none = scaled;
+	}
+	return max_none;
+}
+
+static u64 subpage_pmd_perm_key(const struct mm_struct *mm, pte_t pte)
+{
+	return pgprot_val(pte_pgprot_mm(mm,
+			  pte_mknoncont(pte_mkclean(pte_mkold(pte)))));
+}
+
+static pte_t subpage_pmd_make_entry(const struct mm_struct *mm,
+				    phys_addr_t phys, pte_t sample_pte,
+				    bool any_dirty, bool any_young)
+{
+	pgprot_t prot = pte_pgprot_mm(mm, pte_mknoncont(sample_pte));
+	pte_t entry = phys_pte_mm(mm, phys, prot);
+
+	if (any_dirty)
+		entry = pte_mkdirty(entry);
+	else
+		entry = pte_mkclean(entry);
+	if (any_young)
+		entry = pte_mkyoung(entry);
+	else
+		entry = pte_mkold(entry);
+	return entry;
+}
+
+static bool subpage_pmd_vma_eligible(struct vm_area_struct *vma,
+				     unsigned long start_addr)
+{
+	if (!vma->anon_vma || !vma_is_anonymous(vma))
+		return false;
+	if (vma->vm_flags & (VM_SHARED | VM_DROPPABLE))
+		return false;
+	if (userfaultfd_armed(vma))
+		return false;
+	if (vma_anon_page_offset_at(vma, start_addr).offset)
+		return false;
+	return true;
+}
+
+/*
+ * Fast Path A: Zero-copy in-place re-fold of an intact, exclusive order-7
+ * 2 MiB-aligned folio whose 512 4 KiB PTEs linearly cover [start_addr, +2 MiB).
+ * Expects mmap_lock unlocked on entry; returns with mmap_lock unlocked.
+ */
+static enum scan_result refold_subpage_pmd(struct mm_struct *mm,
+					   unsigned long start_addr,
+					   struct collapse_control *cc)
+{
+	const unsigned int order = get_order(SZ_2M);
+	const unsigned int slots = SZ_2M / SZ_4K;
+	struct vm_area_struct *vma;
+	struct mmu_notifier_range range;
+	enum scan_result result = SCAN_FAIL;
+	pmd_t *pmd, _pmd;
+	pte_t *pte = NULL, first_pte = __pte(0), new_entry;
+	spinlock_t *pmd_ptl, *pte_ptl;
+	struct folio *folio = NULL;
+	phys_addr_t base = 0;
+	u64 perm_key = 0;
+	bool anon_vma_locked = false;
+	bool any_dirty = false, any_young = false;
+	bool pte_uniform = true;
+	int referenced = 0;
+	unsigned int i;
+
+	mmap_write_lock(mm);
+	result = hugepage_vma_revalidate(mm, start_addr, /*expect_anon=*/true,
+					 &vma, cc, order);
+	if (result != SCAN_SUCCEED)
+		goto out_up_write;
+	if (!subpage_pmd_vma_eligible(vma, start_addr)) {
+		result = SCAN_VMA_CHECK;
+		goto out_up_write;
+	}
+	vma_start_write(vma);
+	result = find_pmd_or_thp_or_none(mm, start_addr, &pmd);
+	if (result != SCAN_SUCCEED)
+		goto out_up_write;
+
+	anon_vma_lock_write(vma->anon_vma);
+	anon_vma_locked = true;
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, start_addr,
+				start_addr + SZ_2M);
+	mmu_notifier_invalidate_range_start(&range);
+
+	pmd_ptl = pmd_lock(mm, pmd);
+	if (!pmd_present(*pmd) || pmd_trans_huge(*pmd) || pmd_bad(*pmd)) {
+		spin_unlock(pmd_ptl);
+		mmu_notifier_invalidate_range_end(&range);
+		result = check_pmd_state(pmd);
+		goto out_up_write;
+	}
+	_pmd = pmdp_collapse_flush_subpage(vma, start_addr, pmd);
+	spin_unlock(pmd_ptl);
+	mmu_notifier_invalidate_range_end(&range);
+	tlb_remove_table_sync_one();
+
+	pte = pte_offset_map_lock(mm, &_pmd, start_addr, &pte_ptl);
+	if (!pte) {
+		result = SCAN_NO_PTE_TABLE;
+		goto restore_pmd;
+	}
+
+	result = SCAN_SUCCEED;
+	for (i = 0; i < slots; i++) {
+		unsigned long addr = start_addr + i * SZ_4K;
+		pte_t pteval = ptep_get(pte + i);
+		struct mm_subpage *slot;
+		struct page *page;
+		struct folio *f;
+		phys_addr_t phys;
+
+		if (pte_none_or_zero(pteval) || !pte_present(pteval) ||
+		    pte_protnone(pteval) || pte_uffd(pteval)) {
+			result = SCAN_FAIL;
+			break;
+		}
+		page = vm_normal_page(vma, addr, pteval);
+		if (unlikely(!page) || unlikely(is_zone_device_page(page))) {
+			result = SCAN_PAGE_NULL;
+			break;
+		}
+		f = page_folio(page);
+		phys = pte_phys_mm(mm, pteval);
+		if (i == 0) {
+			folio = f;
+			base = PFN_PHYS(folio_pfn(folio));
+			if (!folio_test_anon(folio) || folio_test_ksm(folio) ||
+			    folio_test_swapcache(folio) ||
+			    folio_contain_hwpoisoned_page(folio) ||
+			    folio_order(folio) != order ||
+			    !IS_ALIGNED(base, SZ_2M) || phys != base ||
+			    folio_mapcount(folio) != slots ||
+			    !folio_test_lru(folio) || folio_test_locked(folio) ||
+			    !mm_subpage_folio_can_refold(folio)) {
+				result = SCAN_FAIL;
+				break;
+			}
+			first_pte = pteval;
+			perm_key = subpage_pmd_perm_key(mm, pteval);
+		} else {
+			if (f != folio || phys != base + i * SZ_4K ||
+			    subpage_pmd_perm_key(mm, pteval) != perm_key) {
+				result = SCAN_FAIL;
+				break;
+			}
+		}
+		slot = mm_subpage_get_from_phys(phys);
+		if (!slot) {
+			result = SCAN_PAGE_NULL;
+			break;
+		}
+		if (!mm_subpage_is_exclusive(slot) || !mm_subpage_can_zap(slot) ||
+		    (cc->is_khugepaged &&
+		     (mm_subpage_is_lazyfree(slot) || folio_test_lazyfree(folio)) &&
+		     !pte_dirty(pteval))) {
+			mm_subpage_put(slot);
+			result = SCAN_PAGE_COUNT;
+			break;
+		}
+		mm_subpage_put(slot);
+
+		if (pte_dirty(pteval))
+			any_dirty = true;
+		if (pte_young(pteval))
+			any_young = true;
+		if (pte_dirty(pteval) != pte_dirty(first_pte) ||
+		    pte_young(pteval) != pte_young(first_pte))
+			pte_uniform = false;
+		if (cc->is_khugepaged &&
+		    folio_pte_referenced(folio, vma, addr, pteval))
+			referenced++;
+	}
+
+	if (result == SCAN_SUCCEED && cc->is_khugepaged && !referenced)
+		result = SCAN_LACK_REFERENCED_PAGE;
+	if (result == SCAN_SUCCEED && pte_write(first_pte) &&
+	    !(vma->vm_flags & VM_WRITE))
+		result = SCAN_FAIL;
+
+	if (result != SCAN_SUCCEED) {
+		pte_unmap_unlock(pte, pte_ptl);
+		pte = NULL;
+		goto restore_pmd;
+	}
+
+	new_entry = subpage_pmd_make_entry(mm, base, first_pte,
+					   any_dirty, any_young);
+	if (!pte_uniform ||
+	    pte_dirty(new_entry) != pte_dirty(first_pte) ||
+	    pte_young(new_entry) != pte_young(first_pte))
+		sync_subpage_pmd_table_all(mm, pte, pmd_mkhuge(pte_pmd(new_entry)));
+	pte_unmap_unlock(pte, pte_ptl);
+	pte = NULL;
+
+	spin_lock(pmd_ptl);
+	VM_WARN_ON_ONCE(!pmd_none(*pmd));
+	if (mm_subpage_refold_deposit(folio, pmd_pgtable(_pmd))) {
+		pmd_populate(mm, pmd, pmd_pgtable(_pmd));
+		spin_unlock(pmd_ptl);
+		result = SCAN_FAIL;
+		goto out_up_write;
+	}
+	/* Order deposited table publication before installing the L2 block. */
+	smp_wmb();
+	set_subpage_pmd_at(mm, start_addr, pmd, pmd_mkhuge(pte_pmd(new_entry)));
+	spin_unlock(pmd_ptl);
+	goto out_up_write;
+
+restore_pmd:
+	spin_lock(pmd_ptl);
+	VM_WARN_ON_ONCE(!pmd_none(*pmd));
+	pmd_populate(mm, pmd, pmd_pgtable(_pmd));
+	spin_unlock(pmd_ptl);
+out_up_write:
+	if (pte)
+		pte_unmap(pte);
+	if (anon_vma_locked)
+		anon_vma_unlock_write(vma->anon_vma);
+	mmap_write_unlock(mm);
+	return result;
+}
+
+/*
+ * Path B: Density-gated copy-collapse of 4 KiB/64 KiB anonymous subpages
+ * into a fresh order-7 (2 MiB) folio, reusing the existing L3 PTE fragment
+ * as the deposited demotion table. Expects mmap_lock unlocked on entry;
+ * returns with mmap_lock unlocked.
+ */
+static enum scan_result collapse_subpage_pmd_copy(struct mm_struct *mm,
+						  unsigned long start_addr,
+						  struct collapse_control *cc)
+{
+	const unsigned int order = get_order(SZ_2M);
+	const unsigned int nr_pages = SZ_2M / PAGE_SIZE;
+	const unsigned int slots = SZ_2M / SZ_4K;
+	const unsigned int slots_per_page = PAGE_SIZE / SZ_4K;
+	gfp_t gfp = (cc->is_khugepaged ? alloc_hugepage_khugepaged_gfpmask() :
+		     GFP_TRANSHUGE) | __GFP_NOWARN | __GFP_NORETRY;
+	int node = collapse_find_target_node(cc);
+	struct mm_subpage_owner **owners = NULL;
+	struct mm_subpage **old_slots = NULL;
+	struct folio *folio = NULL;
+	struct vm_area_struct *vma;
+	struct mmu_notifier_range range;
+	enum scan_result result = SCAN_FAIL;
+	pmd_t *pmd, _pmd;
+	pte_t *pte = NULL, first_pte = __pte(0), new_entry;
+	spinlock_t *pmd_ptl = NULL, *pte_ptl = NULL;
+	u64 perm_key = 0;
+	bool anon_vma_locked = false, owners_ready = false;
+	bool have_prot = false, any_dirty = false, any_young = false;
+	unsigned int max_none, none_or_zero = 0, i;
+	int referenced = 0;
+
+	folio = __folio_alloc(gfp, order, node, &cc->alloc_nmask);
+	if (!folio) {
+		count_mthp_stat(order, MTHP_STAT_COLLAPSE_ALLOC_FAILED);
+		return SCAN_ALLOC_HUGE_PAGE_FAIL;
+	}
+	count_mthp_stat(order, MTHP_STAT_COLLAPSE_ALLOC);
+
+	if (unlikely(mem_cgroup_charge(folio, mm, gfp))) {
+		result = SCAN_CGROUP_CHARGE_FAIL;
+		goto out_nolock;
+	}
+	if (folio_memcg_alloc_deferred(folio)) {
+		result = SCAN_ALLOC_HUGE_PAGE_FAIL;
+		goto out_nolock;
+	}
+
+	owners = kmalloc_array(nr_pages, sizeof(*owners), GFP_KERNEL);
+	old_slots = kcalloc(slots, sizeof(*old_slots), GFP_KERNEL);
+	if (!owners || !old_slots) {
+		result = SCAN_ALLOC_HUGE_PAGE_FAIL;
+		goto out_nolock;
+	}
+	if (mm_subpage_alloc_large_owners(folio, mm_page_shift(mm), GFP_KERNEL,
+					  owners)) {
+		result = SCAN_ALLOC_HUGE_PAGE_FAIL;
+		goto out_nolock;
+	}
+	owners_ready = true;
+
+	mmap_write_lock(mm);
+	result = hugepage_vma_revalidate(mm, start_addr, /*expect_anon=*/true,
+					 &vma, cc, order);
+	if (result != SCAN_SUCCEED)
+		goto out_up_write;
+	if (!subpage_pmd_vma_eligible(vma, start_addr)) {
+		result = SCAN_VMA_CHECK;
+		goto out_up_write;
+	}
+	max_none = subpage_pmd_max_none(cc, vma);
+
+	vma_start_write(vma);
+	result = find_pmd_or_thp_or_none(mm, start_addr, &pmd);
+	if (result != SCAN_SUCCEED)
+		goto out_up_write;
+
+	anon_vma_lock_write(vma->anon_vma);
+	anon_vma_locked = true;
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm, start_addr,
+				start_addr + SZ_2M);
+	mmu_notifier_invalidate_range_start(&range);
+
+	pmd_ptl = pmd_lock(mm, pmd);
+	if (!pmd_present(*pmd) || pmd_trans_huge(*pmd) || pmd_bad(*pmd)) {
+		spin_unlock(pmd_ptl);
+		mmu_notifier_invalidate_range_end(&range);
+		result = check_pmd_state(pmd);
+		goto out_up_write;
+	}
+	_pmd = pmdp_collapse_flush_subpage(vma, start_addr, pmd);
+	spin_unlock(pmd_ptl);
+	mmu_notifier_invalidate_range_end(&range);
+	tlb_remove_table_sync_one();
+
+	pte = pte_offset_map_lock(mm, &_pmd, start_addr, &pte_ptl);
+	if (!pte) {
+		result = SCAN_NO_PTE_TABLE;
+		goto restore_pmd;
+	}
+
+	result = SCAN_SUCCEED;
+	for (i = 0; i < slots; i++) {
+		unsigned long addr = start_addr + i * SZ_4K;
+		pte_t pteval = ptep_get(pte + i);
+		struct mm_subpage *slot;
+		struct page *page;
+		struct folio *src_folio;
+
+		if (pte_none_or_zero(pteval)) {
+			if (++none_or_zero > max_none) {
+				result = SCAN_EXCEED_NONE_PTE;
+				count_mthp_stat(order, MTHP_STAT_COLLAPSE_EXCEED_NONE);
+				break;
+			}
+			continue;
+		}
+		if (!pte_present(pteval)) {
+			result = SCAN_EXCEED_SWAP_PTE;
+			count_mthp_stat(order, MTHP_STAT_COLLAPSE_EXCEED_SWAP);
+			break;
+		}
+		if (pte_protnone(pteval)) {
+			result = SCAN_PTE_NON_PRESENT;
+			break;
+		}
+		if (pte_uffd(pteval)) {
+			result = SCAN_PTE_UFFD;
+			break;
+		}
+		page = vm_normal_page(vma, addr, pteval);
+		if (unlikely(!page) || unlikely(is_zone_device_page(page))) {
+			result = SCAN_PAGE_NULL;
+			break;
+		}
+		src_folio = page_folio(page);
+		if (!folio_test_anon(src_folio) || folio_test_ksm(src_folio)) {
+			result = SCAN_PAGE_ANON;
+			break;
+		}
+		if (folio_test_swapcache(src_folio) ||
+		    folio_contain_hwpoisoned_page(src_folio)) {
+			result = SCAN_FAIL;
+			break;
+		}
+		if (!folio_test_lru(src_folio)) {
+			result = SCAN_PAGE_LRU;
+			break;
+		}
+		if (folio_test_locked(src_folio)) {
+			result = SCAN_PAGE_LOCK;
+			break;
+		}
+		if (!have_prot) {
+			first_pte = pteval;
+			perm_key = subpage_pmd_perm_key(mm, pteval);
+			have_prot = true;
+		} else if (subpage_pmd_perm_key(mm, pteval) != perm_key) {
+			result = SCAN_FAIL;
+			break;
+		}
+		slot = mm_subpage_get_from_phys(pte_phys_mm(mm, pteval));
+		if (!slot) {
+			result = SCAN_PAGE_NULL;
+			break;
+		}
+		if (!mm_subpage_is_exclusive(slot) ||
+		    mm_subpage_mapcount(slot) != 1) {
+			mm_subpage_put(slot);
+			result = SCAN_EXCEED_SHARED_PTE;
+			count_mthp_stat(order, MTHP_STAT_COLLAPSE_EXCEED_SHARED);
+			break;
+		}
+		if (cc->is_khugepaged &&
+		    (mm_subpage_is_lazyfree(slot) || folio_test_lazyfree(src_folio)) &&
+		    !pte_dirty(pteval)) {
+			mm_subpage_put(slot);
+			result = SCAN_PAGE_LAZYFREE;
+			break;
+		}
+		if (!mm_subpage_can_zap(slot)) {
+			mm_subpage_put(slot);
+			result = SCAN_PAGE_COUNT;
+			break;
+		}
+		old_slots[i] = slot;
+		if (pte_dirty(pteval))
+			any_dirty = true;
+		if (pte_young(pteval))
+			any_young = true;
+		if (cc->is_khugepaged &&
+		    folio_pte_referenced(src_folio, vma, addr, pteval))
+			referenced++;
+	}
+	spin_unlock(pte_ptl);
+
+	if (result == SCAN_SUCCEED && !have_prot)
+		result = SCAN_EXCEED_NONE_PTE;
+	if (result == SCAN_SUCCEED && cc->is_khugepaged && !referenced)
+		result = SCAN_LACK_REFERENCED_PAGE;
+	if (result == SCAN_SUCCEED && pte_write(first_pte) &&
+	    !(vma->vm_flags & VM_WRITE))
+		result = SCAN_FAIL;
+	if (result != SCAN_SUCCEED)
+		goto restore_pmd;
+
+	for (i = 0; i < slots; i++) {
+		struct page *dst_page = folio_page(folio, i / slots_per_page);
+		unsigned int dst_off = (i % slots_per_page) * SZ_4K;
+
+		if (!old_slots[i]) {
+			clear_user_subpage_range(dst_page, dst_off, SZ_4K);
+		} else if (copy_user_subpage_range(dst_page, dst_off,
+						   mm_subpage_page(old_slots[i]),
+						   mm_subpage_offset(old_slots[i]),
+						   SZ_4K)) {
+			result = SCAN_COPY_MC;
+			goto restore_pmd;
+		}
+	}
+
+	__folio_mark_uptodate(folio);
+	new_entry = subpage_pmd_make_entry(mm, PFN_PHYS(folio_pfn(folio)),
+					   first_pte, any_dirty, any_young);
+
+	spin_lock(pte_ptl);
+	for (i = 0; i < slots; i++) {
+		if (!old_slots[i]) {
+			pte_t pteval = ptep_get(pte + i);
+
+			if (!pte_none(pteval))
+				ksm_might_unmap_zero_page(mm, pteval);
+		}
+	}
+	clear_full_ptes(mm, start_addr, pte, slots, 0);
+	for (i = 0; i < slots; i++) {
+		if (old_slots[i])
+			mm_subpage_remove_anon_rmap(old_slots[i], vma);
+	}
+	mm_subpage_add_new_anon_rmap_large(folio, owners, nr_pages, vma, start_addr);
+	set_ptes(mm, start_addr, pte, new_entry, slots);
+	if (none_or_zero)
+		add_mm_counter(mm, MM_ANONPAGES, none_or_zero);
+	folio_add_lru_vma(folio, vma);
+	deferred_split_folio(folio, false);
+	pte_unmap_unlock(pte, pte_ptl);
+	pte = NULL;
+
+	spin_lock(pmd_ptl);
+	VM_WARN_ON_ONCE(!pmd_none(*pmd));
+	mm_subpage_deposit(owners[0], pmd_pgtable(_pmd));
+	/* Order deposited table publication before installing the L2 block. */
+	smp_wmb();
+	set_subpage_pmd_at(mm, start_addr, pmd, pmd_mkhuge(pte_pmd(new_entry)));
+	spin_unlock(pmd_ptl);
+
+	folio = NULL;
+	owners_ready = false;
+
+	anon_vma_unlock_write(vma->anon_vma);
+	mmap_write_unlock(mm);
+
+	/* Drop old PTE mapping ref + our lookup ref outside all locks. */
+	for (i = 0; i < slots; i++) {
+		if (old_slots[i]) {
+			mm_subpage_put(old_slots[i]);
+			mm_subpage_put(old_slots[i]);
+		}
+	}
+	kfree(old_slots);
+	kfree(owners);
+	return SCAN_SUCCEED;
+
+restore_pmd:
+	spin_lock(pmd_ptl);
+	VM_WARN_ON_ONCE(!pmd_none(*pmd));
+	pmd_populate(mm, pmd, pmd_pgtable(_pmd));
+	spin_unlock(pmd_ptl);
+out_up_write:
+	if (pte)
+		pte_unmap(pte);
+	if (anon_vma_locked)
+		anon_vma_unlock_write(vma->anon_vma);
+	mmap_write_unlock(mm);
+	if (old_slots) {
+		for (i = 0; i < slots; i++)
+			if (old_slots[i])
+				mm_subpage_put(old_slots[i]);
+	}
+out_nolock:
+	if (owners_ready)
+		mm_subpage_free_large_owners(folio, owners, nr_pages);
+	if (folio)
+		folio_put(folio);
+	kfree(old_slots);
+	kfree(owners);
+	return result;
+}
+
+static enum scan_result collapse_scan_subpage_pmd(struct mm_struct *mm,
+						  struct vm_area_struct *vma,
+						  unsigned long start_addr,
+						  bool *lock_dropped,
+						  struct collapse_control *cc)
+{
+	const unsigned int order = get_order(SZ_2M);
+	const unsigned int slots = SZ_2M / SZ_4K;
+	const unsigned int max_none = subpage_pmd_max_none(cc, vma);
+	pmd_t *pmd;
+	pte_t *pte;
+	spinlock_t *ptl;
+	struct folio *refold_folio = NULL, *folio = NULL;
+	phys_addr_t refold_base = 0;
+	u64 perm_key = 0;
+	bool have_prot = false, can_refold = true;
+	int none_or_zero = 0, referenced = 0;
+	enum scan_result result = SCAN_FAIL;
+	unsigned int i;
+
+	if (WARN_ON_ONCE(start_addr & ~pmd_mask_mm(mm)))
+		return SCAN_ADDRESS_RANGE;
+
+	if (!subpage_pmd_vma_eligible(vma, start_addr)) {
+		cc->progress++;
+		return SCAN_VMA_CHECK;
+	}
+
+	result = find_pmd_or_thp_or_none(mm, start_addr, &pmd);
+	if (result != SCAN_SUCCEED) {
+		cc->progress++;
+		return result;
+	}
+
+	collapse_control_init_scan(cc);
+
+	pte = pte_offset_map_lock(mm, pmd, start_addr, &ptl);
+	if (!pte) {
+		cc->progress++;
+		return SCAN_NO_PTE_TABLE;
+	}
+
+	for (i = 0; i < slots; i++) {
+		unsigned long addr = start_addr + i * SZ_4K;
+		pte_t pteval = ptep_get(pte + i);
+		struct mm_subpage *slot;
+		struct page *page;
+		phys_addr_t phys;
+		int node;
+
+		cc->progress++;
+
+		if (pte_none_or_zero(pteval)) {
+			can_refold = false;
+			if (++none_or_zero > max_none) {
+				result = SCAN_EXCEED_NONE_PTE;
+				count_mthp_stat(order, MTHP_STAT_COLLAPSE_EXCEED_NONE);
+				goto out_unmap;
+			}
+			continue;
+		}
+		if (!pte_present(pteval)) {
+			result = SCAN_EXCEED_SWAP_PTE;
+			count_mthp_stat(order, MTHP_STAT_COLLAPSE_EXCEED_SWAP);
+			goto out_unmap;
+		}
+		if (pte_protnone(pteval)) {
+			result = SCAN_PTE_NON_PRESENT;
+			goto out_unmap;
+		}
+		if (pte_uffd(pteval)) {
+			result = SCAN_PTE_UFFD;
+			goto out_unmap;
+		}
+		page = vm_normal_page(vma, addr, pteval);
+		if (unlikely(!page) || unlikely(is_zone_device_page(page))) {
+			result = SCAN_PAGE_NULL;
+			goto out_unmap;
+		}
+		folio = page_folio(page);
+		if (!folio_test_anon(folio) || folio_test_ksm(folio)) {
+			result = SCAN_PAGE_ANON;
+			goto out_unmap;
+		}
+		if (folio_test_swapcache(folio) || folio_test_hwpoison(folio)) {
+			result = SCAN_FAIL;
+			goto out_unmap;
+		}
+		if (!folio_test_lru(folio)) {
+			result = SCAN_PAGE_LRU;
+			goto out_unmap;
+		}
+		if (folio_test_locked(folio)) {
+			result = SCAN_PAGE_LOCK;
+			goto out_unmap;
+		}
+		if (!have_prot) {
+			perm_key = subpage_pmd_perm_key(mm, pteval);
+			have_prot = true;
+		} else if (subpage_pmd_perm_key(mm, pteval) != perm_key) {
+			result = SCAN_FAIL;
+			goto out_unmap;
+		}
+		phys = pte_phys_mm(mm, pteval);
+		slot = mm_subpage_get_from_phys(phys);
+		if (!slot) {
+			result = SCAN_PAGE_NULL;
+			goto out_unmap;
+		}
+		if (!mm_subpage_is_exclusive(slot) ||
+		    mm_subpage_mapcount(slot) != 1) {
+			mm_subpage_put(slot);
+			result = SCAN_EXCEED_SHARED_PTE;
+			count_mthp_stat(order, MTHP_STAT_COLLAPSE_EXCEED_SHARED);
+			goto out_unmap;
+		}
+		if (cc->is_khugepaged &&
+		    (mm_subpage_is_lazyfree(slot) || folio_test_lazyfree(folio)) &&
+		    !pte_dirty(pteval)) {
+			mm_subpage_put(slot);
+			result = SCAN_PAGE_LAZYFREE;
+			goto out_unmap;
+		}
+		if (!mm_subpage_can_zap(slot)) {
+			mm_subpage_put(slot);
+			result = SCAN_PAGE_COUNT;
+			goto out_unmap;
+		}
+		mm_subpage_put(slot);
+
+		if (can_refold) {
+			if (i == 0) {
+				refold_folio = folio;
+				refold_base = PFN_PHYS(folio_pfn(folio));
+				if (folio_order(folio) != order ||
+				    !IS_ALIGNED(refold_base, SZ_2M) ||
+				    phys != refold_base ||
+				    folio_mapcount(folio) != slots ||
+				    !mm_subpage_folio_can_refold(folio))
+					can_refold = false;
+			} else if (folio != refold_folio ||
+				   phys != refold_base + i * SZ_4K) {
+				can_refold = false;
+			}
+		}
+
+		node = folio_nid(folio);
+		if (collapse_scan_abort(node, cc)) {
+			result = SCAN_SCAN_ABORT;
+			goto out_unmap;
+		}
+		cc->node_load[node]++;
+
+		if (cc->is_khugepaged &&
+		    folio_pte_referenced(folio, vma, addr, pteval))
+			referenced++;
+	}
+
+	if (!have_prot)
+		result = SCAN_EXCEED_NONE_PTE;
+	else if (cc->is_khugepaged && !referenced)
+		result = SCAN_LACK_REFERENCED_PAGE;
+	else
+		result = SCAN_SUCCEED;
+
+out_unmap:
+	pte_unmap_unlock(pte, ptl);
+	if (result == SCAN_SUCCEED) {
+		mmap_read_unlock(mm);
+		*lock_dropped = true;
+		if (can_refold && !none_or_zero) {
+			result = refold_subpage_pmd(mm, start_addr, cc);
+			if (result == SCAN_SUCCEED || cc->is_khugepaged)
+				return result;
+		}
+		result = collapse_subpage_pmd_copy(mm, start_addr, cc);
+	}
+	return result;
+}
+#else
+static enum scan_result collapse_scan_subpage_pmd(struct mm_struct *mm,
+						  struct vm_area_struct *vma,
+						  unsigned long start_addr,
+						  bool *lock_dropped,
+						  struct collapse_control *cc)
+{
+	return SCAN_VMA_CHECK;
+}
+#endif
 
 static void collect_mm_slot(struct mm_slot *slot)
 {
@@ -2819,9 +3564,16 @@ static enum scan_result collapse_single_pmd(unsigned long addr,
 	mmap_assert_locked(mm);
 
 	if (vma_is_anonymous(vma)) {
-		result = collapse_scan_pmd(mm, vma, addr, lock_dropped, cc);
+		if (subpage_pmd_mm(mm))
+			result = collapse_scan_subpage_pmd(mm, vma, addr,
+							   lock_dropped, cc);
+		else
+			result = collapse_scan_pmd(mm, vma, addr,
+						   lock_dropped, cc);
 		goto end;
 	}
+	if (subpage_pmd_mm(mm))
+		return SCAN_VMA_CHECK;
 
 	file = get_file(vma->vm_file);
 	pgoff = linear_page_index(vma, addr);
@@ -2902,6 +3654,8 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 
 	vma_iter_init(&vmi, mm, khugepaged_scan.address);
 	for_each_vma(vmi, vma) {
+		const unsigned long pmd_size = subpage_pmd_mm(mm) ?
+					       pmd_size_mm(mm) : HPAGE_PMD_SIZE;
 		unsigned long hstart, hend;
 
 		cond_resched();
@@ -2913,15 +3667,15 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 			cc->progress++;
 			continue;
 		}
-		hstart = ALIGN(vma->vm_start, HPAGE_PMD_SIZE);
-		hend = ALIGN_DOWN(vma->vm_end, HPAGE_PMD_SIZE);
+		hstart = ALIGN(vma->vm_start, pmd_size);
+		hend = ALIGN_DOWN(vma->vm_end, pmd_size);
 		if (khugepaged_scan.address > hend) {
 			cc->progress++;
 			continue;
 		}
 		if (khugepaged_scan.address < hstart)
 			khugepaged_scan.address = hstart;
-		VM_BUG_ON(khugepaged_scan.address & ~HPAGE_PMD_MASK);
+		VM_WARN_ON_ONCE(khugepaged_scan.address & (pmd_size - 1));
 
 		while (khugepaged_scan.address < hend) {
 			bool lock_dropped = false;
@@ -2931,13 +3685,13 @@ static void collapse_scan_mm_slot(unsigned int progress_max,
 				goto breakouterloop;
 
 			VM_WARN_ON_ONCE(khugepaged_scan.address < hstart ||
-				  khugepaged_scan.address + HPAGE_PMD_SIZE >
+				  khugepaged_scan.address + pmd_size >
 				  hend);
 
 			*result = collapse_single_pmd(khugepaged_scan.address,
 						      vma, &lock_dropped, cc);
 			/* move to next address */
-			khugepaged_scan.address += HPAGE_PMD_SIZE;
+			khugepaged_scan.address += pmd_size;
 			if (lock_dropped)
 				/*
 				 * We released mmap_lock so break loop.  Note
@@ -3250,6 +4004,12 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 {
 	struct collapse_control *cc;
 	struct mm_struct *mm = vma->vm_mm;
+	const unsigned long pmd_size = subpage_pmd_mm(mm) ?
+				       pmd_size_mm(mm) : HPAGE_PMD_SIZE;
+	const unsigned int pmd_shift = subpage_pmd_mm(mm) ?
+				       pmd_shift_mm(mm) : HPAGE_PMD_SHIFT;
+	const unsigned int pmd_order = subpage_pmd_mm(mm) ?
+				       get_order(SZ_2M) : HPAGE_PMD_ORDER;
 	unsigned long hstart, hend, addr;
 	enum scan_result last_fail = SCAN_FAIL;
 	int thps = 0;
@@ -3261,8 +4021,8 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 	if (!collapse_possible(vma, vma->vm_flags, TVA_FORCED_COLLAPSE))
 		return -EINVAL;
 
-	hstart = ALIGN(start, HPAGE_PMD_SIZE);
-	hend = ALIGN_DOWN(end, HPAGE_PMD_SIZE);
+	hstart = ALIGN(start, pmd_size);
+	hend = ALIGN_DOWN(end, pmd_size);
 
 	if (hstart >= hend)
 		return 0;
@@ -3276,7 +4036,7 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 	mmgrab(mm);
 	lru_add_drain_all();
 
-	for (addr = hstart; addr < hend; addr += HPAGE_PMD_SIZE) {
+	for (addr = hstart; addr < hend; addr += pmd_size) {
 		enum scan_result result = SCAN_FAIL;
 
 		if (mmap_unlocked) {
@@ -3285,13 +4045,13 @@ int madvise_collapse(struct vm_area_struct *vma, unsigned long start,
 			mmap_unlocked = false;
 			*lock_dropped = true;
 			result = hugepage_vma_revalidate(mm, addr, false, &vma,
-							 cc, HPAGE_PMD_ORDER);
+							 cc, pmd_order);
 			if (result != SCAN_SUCCEED) {
 				last_fail = result;
 				goto out_nolock;
 			}
 
-			hend = min(hend, vma->vm_end & HPAGE_PMD_MASK);
+			hend = min(hend, ALIGN_DOWN(vma->vm_end, pmd_size));
 		}
 
 		result = collapse_single_pmd(addr, vma, &mmap_unlocked, cc);
@@ -3332,6 +4092,39 @@ out_nolock:
 	mmdrop(mm);
 	kfree(cc);
 
-	return thps == ((hend - hstart) >> HPAGE_PMD_SHIFT) ? 0
+	return thps == ((hend - hstart) >> pmd_shift) ? 0
 			: madvise_collapse_errno(last_fail);
 }
+
+#if IS_ENABLED(CONFIG_KUNIT) && defined(CONFIG_MM_SUBPAGE_PMD)
+int khugepaged_collapse_subpage_pmd_test(struct vm_area_struct *vma,
+					 unsigned long addr,
+					 bool is_khugepaged)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct collapse_control *cc;
+	bool lock_dropped = false;
+	enum scan_result res;
+
+	cc = kzalloc_obj(*cc);
+	if (!cc)
+		return -ENOMEM;
+	cc->is_khugepaged = is_khugepaged;
+	lru_add_drain_all();
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, addr);
+	if (!vma) {
+		mmap_read_unlock(mm);
+		kfree(cc);
+		return -EINVAL;
+	}
+	res = collapse_scan_subpage_pmd(mm, vma, addr, &lock_dropped, cc);
+	if (!lock_dropped)
+		mmap_read_unlock(mm);
+	kfree(cc);
+	if (res == SCAN_SUCCEED || res == SCAN_PMD_MAPPED)
+		return 0;
+	return madvise_collapse_errno(res);
+}
+EXPORT_SYMBOL_IF_KUNIT(khugepaged_collapse_subpage_pmd_test);
+#endif

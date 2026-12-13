@@ -1351,31 +1351,16 @@ static inline pmd_t pmdp_collapse_flush_subpage(struct vm_area_struct *vma,
 	return pmd;
 }
 
-static inline void sync_subpage_pmd_table(struct mm_struct *mm,
-					  unsigned long addr,
-					  pte_t *table, pmd_t old)
+static inline void sync_subpage_pmd_table_all(struct mm_struct *mm,
+					      pte_t *table, pmd_t pmd)
 {
 	const unsigned int slots = pmd_size_mm(mm) >> mm_page_shift(mm);
 	const u64 addr_mask = arm64_user_leaf_addr_mask(mm);
-	const pteval_t want_attr = (pmd_val(old) & ~addr_mask) |
+	const pteval_t want_attr = (pmd_val(pmd) & ~addr_mask) |
 				   (PTE_TYPE_PAGE & ~PTE_VALID);
-	const pte_t cur0 = __ptep_get(table);
-	const pteval_t cur_attr = pte_val(cur0) & ~(addr_mask | PTE_CONT);
 	const bool valid = pte_valid(__pte(want_attr));
 	unsigned int i;
 
-	if (cur_attr == want_attr)
-		return;
-
-#ifdef CONFIG_PAGE_TABLE_CHECK
-	{
-		pte_t target0 = __pte((pte_val(cur0) & addr_mask) | want_attr);
-
-		if (pte_user_accessible_page(mm, addr, cur0) !=
-		    pte_user_accessible_page(mm, addr, target0))
-			page_table_check_ptes_set(mm, addr, table, target0, slots);
-	}
-#endif
 	for (i = 0; i < slots; i++) {
 		pte_t ptent = __ptep_get(table + i);
 		pteval_t cont = valid ? (pte_val(ptent) & PTE_CONT) : 0;
@@ -1383,6 +1368,32 @@ static inline void sync_subpage_pmd_table(struct mm_struct *mm,
 		__set_pte_nosync(table + i,
 				 __pte((pte_val(ptent) & addr_mask) | want_attr | cont));
 	}
+}
+
+static inline void sync_subpage_pmd_table(struct mm_struct *mm,
+					  unsigned long addr,
+					  pte_t *table, pmd_t old)
+{
+	const u64 addr_mask = arm64_user_leaf_addr_mask(mm);
+	const pteval_t want_attr = (pmd_val(old) & ~addr_mask) |
+				   (PTE_TYPE_PAGE & ~PTE_VALID);
+	const pte_t cur0 = __ptep_get(table);
+	const pteval_t cur_attr = pte_val(cur0) & ~(addr_mask | PTE_CONT);
+
+	if (cur_attr == want_attr)
+		return;
+
+#ifdef CONFIG_PAGE_TABLE_CHECK
+	{
+		const unsigned int slots = pmd_size_mm(mm) >> mm_page_shift(mm);
+		pte_t target0 = __pte((pte_val(cur0) & addr_mask) | want_attr);
+
+		if (pte_user_accessible_page(mm, addr, cur0) !=
+		    pte_user_accessible_page(mm, addr, target0))
+			page_table_check_ptes_set(mm, addr, table, target0, slots);
+	}
+#endif
+	sync_subpage_pmd_table_all(mm, table, old);
 }
 #endif
 

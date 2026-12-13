@@ -10,6 +10,8 @@
 struct mm_subpage_owner;
 #ifdef CONFIG_MM_SUBPAGE_PMD
 void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table);
+bool mm_subpage_folio_can_refold(struct folio *folio);
+int mm_subpage_refold_deposit(struct folio *folio, pgtable_t table);
 #endif
 struct rmap_walk_control;
 struct anon_vma;

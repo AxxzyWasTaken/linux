@@ -1814,6 +1814,63 @@ void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table)
 	first->pool->pte_fragment = table;
 }
 
+bool mm_subpage_folio_can_refold(struct folio *folio)
+{
+	struct page_ext *ext;
+	struct mm_subpage_ext *subext;
+	struct mm_subpage_owner *owner;
+	unsigned long flags;
+	bool ok = false;
+
+	if (!folio_test_large(folio) || !folio_test_anon(folio))
+		return false;
+	ext = subpage_ext_get(&folio->page);
+	if (!ext)
+		return false;
+	subext = page_ext_data(ext, &mm_subpage_ext_ops);
+	owner = rcu_dereference(subext->owner);
+	if (owner) {
+		struct mm_subpage_pool *pool = owner->pool;
+
+		spin_lock_irqsave(&pool->lock, flags);
+		ok = !owner->detached && !owner->migrating &&
+		     pool->closed && !pool->pte_fragment &&
+		     pool->backing_pages == folio_nr_pages(folio);
+		spin_unlock_irqrestore(&pool->lock, flags);
+	}
+	page_ext_put(ext);
+	return ok;
+}
+
+int mm_subpage_refold_deposit(struct folio *folio, pgtable_t table)
+{
+	struct page_ext *ext;
+	struct mm_subpage_ext *subext;
+	struct mm_subpage_owner *owner;
+	unsigned long flags;
+	int ret = -EBUSY;
+
+	ext = subpage_ext_get(&folio->page);
+	if (!ext)
+		return -EINVAL;
+	subext = page_ext_data(ext, &mm_subpage_ext_ops);
+	owner = rcu_dereference(subext->owner);
+	if (owner) {
+		struct mm_subpage_pool *pool = owner->pool;
+
+		spin_lock_irqsave(&pool->lock, flags);
+		if (!owner->detached && !owner->migrating &&
+		    pool->closed && !pool->pte_fragment &&
+		    pool->backing_pages == folio_nr_pages(folio)) {
+			pool->pte_fragment = table;
+			ret = 0;
+		}
+		spin_unlock_irqrestore(&pool->lock, flags);
+	}
+	page_ext_put(ext);
+	return ret;
+}
+
 /*
  * Demote a 2 MiB subpage PMD block to its deposited L3 PTE fragment.
  * Capture any concurrent hardware AF/DBM updates when invalidating the

@@ -215,14 +215,21 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
 
 		if (!cont_order || !vma_is_anonymous(vma))
 			return 0;
-		if (type != TVA_PAGEFAULT && type != TVA_SMAPS)
+		if (type == TVA_PAGEFAULT || type == TVA_SMAPS) {
+			if (__vma_thp_disabled(vma, vm_flags, false))
+				return 0;
+			if (subpage_pmd_mm(vma->vm_mm))
+				orders &= BIT(cont_order) | BIT(get_order(SZ_2M));
+			else
+				orders &= BIT(cont_order);
+		} else if (subpage_pmd_mm(vma->vm_mm) &&
+			   (type == TVA_KHUGEPAGED || type == TVA_FORCED_COLLAPSE)) {
+			if (__vma_thp_disabled(vma, vm_flags, forced_collapse))
+				return 0;
+			orders &= BIT(get_order(SZ_2M));
+		} else {
 			return 0;
-		if (__vma_thp_disabled(vma, vm_flags, false))
-			return 0;
-		if (subpage_pmd_mm(vma->vm_mm))
-			orders &= BIT(cont_order) | BIT(get_order(SZ_2M));
-		else
-			orders &= BIT(cont_order);
+		}
 		if (!orders)
 			return 0;
 	} else

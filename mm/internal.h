@@ -36,6 +36,11 @@ static inline bool subpage_pmd_mm(const struct mm_struct *mm)
 void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 			 unsigned long addr);
 
+#if IS_ENABLED(CONFIG_KUNIT) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+int khugepaged_collapse_subpage_pmd_test(struct vm_area_struct *vma,
+					 unsigned long addr,
+					 bool is_khugepaged);
+#endif
 static inline void split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 				     unsigned long addr)
 {

@@ -7029,6 +7029,7 @@ static vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
 		return ret;
+	khugepaged_enter_vma(vma, vma->vm_flags);
 	ret = VM_FAULT_FALLBACK;
 	table = pte_alloc_one(mm);
 	if (!table)
@@ -7421,8 +7422,13 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	if (ret)
 		return ret;
 #ifdef CONFIG_MM_SUBPAGE
-	if (mm_page_size(vma->vm_mm) < PAGE_SIZE)
+	if (mm_page_size(vma->vm_mm) < PAGE_SIZE) {
+		if (subpage_pmd_mm(vma->vm_mm) &&
+		    !mm_flags_test(MMF_VM_HUGEPAGE, vma->vm_mm) &&
+		    !(vma->vm_flags & VM_NOHUGEPAGE))
+			khugepaged_enter_vma(vma, vma->vm_flags);
 		return do_anonymous_subpage(vmf);
+	}
 #endif
 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
 	folio = alloc_anon_folio(vmf);
