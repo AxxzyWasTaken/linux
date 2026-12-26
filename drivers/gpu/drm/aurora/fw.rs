@@ -4903,18 +4903,15 @@ impl FeedDetector {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
     }
 
-    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`) or
-    /// refill/turnaround-exposed (`wanted`). Paced desktop compositing and short bursts
-    /// leave both false.
+    /// True while a sustained GPU workload is active, whether GPU-bound (`bound`),
+    /// refill/turnaround-exposed (`wanted`), or duty-sustained (`sustained_until`).
+    /// Paced desktop compositing and short bursts leave all three false.
     #[inline]
     pub(crate) fn sustained(&self, now_ns: u64) -> bool {
-        self.bound(now_ns) || self.wanted(now_ns)
-    }
-
-    #[inline]
-    pub(crate) fn sustained(&self, now_ns: u64) -> bool {
-        !self.stopping.load(Ordering::Acquire)
-            && now_ns < self.sustained_until.load(Ordering::Acquire)
+        self.bound(now_ns)
+            || self.wanted(now_ns)
+            || (!self.stopping.load(Ordering::Acquire)
+                && now_ns < self.sustained_until.load(Ordering::Acquire))
     }
 
     #[inline]
