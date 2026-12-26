@@ -238,7 +238,8 @@ void iomfb_v27_blm_on_present(struct apple_dcp *dcp,
 			      u32 refresh_hz, bool valid, bool skip_settle,
 			      u32 damage_px);
 void iomfb_v27_blm_on_displayed(struct apple_dcp *dcp);
-void iomfb_v27_blm_kick(struct apple_dcp *dcp);
+void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm);
+void iomfb_v27_blm_rearm(struct apple_dcp *dcp);
 void iomfb_v27_blm_mark_dirty(struct apple_dcp *dcp);
 void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
