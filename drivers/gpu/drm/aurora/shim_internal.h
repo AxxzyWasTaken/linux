@@ -318,7 +318,7 @@ bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
 				     u32 *max_level);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr,
-				 bool demand_effort);
+				 bool demand_effort, bool split_effort);
 void aurora_shim_clpc_poke_effort(struct aurora_clpc_ctx *ctx, u32 effort,
 				  u64 seen_waits);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
