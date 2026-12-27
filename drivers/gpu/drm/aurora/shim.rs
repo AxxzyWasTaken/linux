@@ -390,6 +390,11 @@ extern "C" {
         swap_free_out: *mut u64,
         evictable_anon_out: *mut u64,
     );
+    fn aurora_shim_gem_reclaim_state(
+        obj: *mut bindings::drm_gem_object,
+        bounded_out: *mut bool,
+        gfp_out: *mut u32,
+    );
     fn aurora_trace_memory_refused(
         bytes: u64,
         used: u64,
@@ -398,6 +403,24 @@ extern "C" {
         device: bool,
         unreclaimable: bool,
         transfer: bool,
+    );
+    fn aurora_trace_pool_refused(
+        req_bytes: u64,
+        req_blocks: u32,
+        old_bytes: u64,
+        arena_used: u64,
+        arena_largest_free: u64,
+        arena_count: u32,
+        render: bool,
+        sibling: bool,
+        err: i32,
+    );
+    fn aurora_trace_restore_failed(
+        bytes: u64,
+        vm_id: u32,
+        bounded_reclaim: bool,
+        gfp_mask: u32,
+        err: i32,
     );
 }
 
@@ -430,7 +453,7 @@ shim_pass!(
     fn huge_mnt_create => aurora_shim_huge_mnt_create(ddev: *mut bindings::drm_device);
     fn mbox_get => aurora_shim_mbox_get(dev: *mut bindings::device, idx: i32) -> *mut AppleMbox;
     fn mbox_stop_cpu => aurora_shim_mbox_stop_cpu(mbox: *mut AppleMbox) -> bool;
-    fn available_bytes => aurora_shim_available_bytes() -> u64;
+    fn swap_free_bytes => aurora_shim_swap_free_bytes() -> u64;
     fn sys_ram_bytes => aurora_shim_sys_ram_bytes() -> u64;
     fn timer_freq => aurora_shim_timer_freq() -> u64;
     fn timer_counter => aurora_shim_timer_counter() -> u64;
@@ -608,6 +631,9 @@ shim_nonnull!(
         ctx: *mut ClpcCtx, effort: u32, seen_waits: u64,
     );
     fn clpc_repoke_effort => aurora_shim_clpc_repoke_effort(ctx: *mut ClpcCtx);
+    fn clpc_note_submissions => aurora_shim_clpc_note_submissions(
+        ctx: *mut ClpcCtx, count: u32,
+    );
     fn clpc_set_power_mw => aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
 );
 shim_nonnull!(
@@ -2373,6 +2399,58 @@ pub(crate) fn trace_memory_refused(
             unreclaimable,
             transfer,
         );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trace_pool_refused(
+    req_bytes: u64,
+    req_blocks: u32,
+    old_bytes: u64,
+    arena_used: u64,
+    arena_largest_free: u64,
+    arena_count: u32,
+    render: bool,
+    sibling: bool,
+    err: i32,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_pool_refused(
+            req_bytes,
+            req_blocks,
+            old_bytes,
+            arena_used,
+            arena_largest_free,
+            arena_count,
+            render,
+            sibling,
+            err,
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn gem_reclaim_state(obj: *mut bindings::drm_gem_object) -> (bool, u32) {
+    let mut bounded = false;
+    let mut gfp = 0u32;
+    // SAFETY: `obj` is a live shmem GEM object owned by the caller; out-pointers are stack locals.
+    unsafe { aurora_shim_gem_reclaim_state(obj, &mut bounded, &mut gfp) };
+    (bounded, gfp)
+}
+
+#[inline]
+pub(crate) fn trace_restore_failed(
+    bytes: u64,
+    vm_id: u32,
+    bounded_reclaim: bool,
+    gfp_mask: u32,
+    err: i32,
+) {
+    // SAFETY: static-key tracepoint helper with plain scalar arguments.
+    unsafe {
+        aurora_trace_restore_failed(bytes, vm_id, bounded_reclaim, gfp_mask, err);
     }
 }
 

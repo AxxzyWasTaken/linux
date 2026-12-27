@@ -2841,7 +2841,7 @@ mod tests {
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
         for (spec, is_m5, ckib, rkib) in [
-            (g17p, false, 23_616, 51_872), (m5, true, 40_976, 13_152),
+            (g17p, false, 23_616, 56_992), (m5, true, 40_976, 23_392),
         ] {
             let mut all: KVec<(u64, u64)> = KVec::new();
             let mut check = |cl: &[(u64, u64)], lo: &[(u64, u64)]| {
@@ -3449,8 +3449,8 @@ mod tests {
             let dir = board.dir_entries() as usize;
             for is_render in [true, false] {
                 let (gva, slot, blocks) = if is_render {
-                    (queue::M5_RENDER_POOL_ARENA.start, 131, 18)
-                } else { (0x84_0000_0000, 32, resources::DEFAULT_POOL_BLOCKS) };
+                    (target::M5_POOL_ARENA.start, 131, 18)
+                } else { (target::M5_DEFAULT_POOLS, 32, resources::DEFAULT_POOL_BLOCKS) };
                 let lay = queue::SksmPoolLayout::m5_with_blocks(board, is_render, gva, blocks);
                 eqs!(lay.blk_bytes => board.block_bytes(), (dir * 8) % chip::PAGE_SIZE => 0,
                     lay.table_bytes => dir * 8 + chip::PAGE_SIZE);
@@ -4916,6 +4916,91 @@ mod tests {
         eqs!(slot.in_flight() => 1); slot.retire_hardirq(c, 0);
     }
 
+    #[test] fn test_m5_comp_visibility_barrier_when_cost_zero() {
+        use queue::{ComputeChannelPick, ComputeVisibility, COMPUTE_CHANNELS_MAX};
+
+        let m5_max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
+        let m5_pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
+        let m5_j813 = ok!(chip::select_t8142_for_opp_count(13));
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        for spec in [m5_max, m5_j813, g18] {
+            eqs!(spec.compute_channels() => 1);
+            checks!(spec.compute_visible_completion());
+        }
+        eqs!(m5_pro.compute_channels() => 3);
+        checks!(m5_pro.compute_visible_completion(), !g17p.compute_visible_completion());
+
+        let sib = stamp_slot!(32);
+        let (_, s1) = ok!(sib.push(true));
+        let mut vis = [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX];
+        vis[1].publish(s1, false);
+
+        /* Dependent compute with cost == 0 on a compute_channels() == 1 M5/M6 chip
+         * must still hit the sibling visibility barrier without invoking channel pick. */
+        let mut cmd = ring::DecodedCmd::zeroed();
+        cmd.compute.prior_compute = 1;
+        eqs!(cmd.compute.compute_flags & ring::COST_MASK => 0);
+        for spec in [m5_max, m5_j813, g18] {
+            let mut picked = false;
+            let res = queue::select_sksm_compute_channel(
+                spec, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+                || { picked = true; 1 },
+            );
+            checks!(matches!(res, ComputeChannelPick::VisibilityBarrier(_)), !picked);
+        }
+
+        /* Single-channel fast path (no siblings): no barrier and no channel pick. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, false, &vis, |_| None,
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Independent compute (prior_compute == 0) with cost == 0: no barrier and stays on ch 0
+         * when compute_channels() == 1, while compute_channels() > 1 invokes channel pick. */
+        let mut indep = ring::DecodedCmd::zeroed();
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_pro, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Independent heavy compute (cost != 0) invokes channel pick to fan out. */
+        indep.compute.compute_flags = ring::COST_HEAVY;
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &indep, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(1)), picked);
+
+        /* Non-visible-completion chip (G17P) does not trigger the M5 visibility barrier. */
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            g17p, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+
+        /* Once the sibling retires, dependent cost == 0 compute proceeds on ch 0 without pick. */
+        sib.retire_hardirq(s1, 0);
+        let mut picked = false;
+        let res = queue::select_sksm_compute_channel(
+            m5_max, &cmd, true, &vis, |i| (i == 0).then_some(&*sib),
+            || { picked = true; 1 },
+        );
+        checks!(matches!(res, ComputeChannelPick::Channel(0)), !picked);
+    }
+
     #[test] fn test_compute_channel() {
         use queue::compute_channel as pick;
         eqs!(pick(false, &[(5, 1), (0, 0)], true) => Some(0),
@@ -5192,8 +5277,14 @@ mod tests {
     #[test] fn test_private_memory_headroom() {
         let gib = 1u64 << 30;
         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
-        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
-            ledger.fits(51 * gib, || 55 * gib));
+        let h = |avail| gem::MemHeadroom { avail, swap_free: 0, evictable_anon: 0 };
+        // Physical headroom is enforced even below 50% of RAM (no 50%-RAM bypass).
+        checks!(
+            !ledger.fits(gib, || h(0)),
+            ledger.fits(gib, || h(5 * gib)),
+            !ledger.fits(51 * gib, || h(52 * gib)),
+            ledger.fits(51 * gib, || h(55 * gib)),
+        );
     }
 
     #[test] fn test_private_memory_budget() {
@@ -5363,16 +5454,15 @@ mod tests {
             field("unreclaimable_limit ") => Some(gem::pct_of(ram, 67)),
         );
 
-        // Private commitments may exceed the fixed pin limit. Only resident
-        // pages contribute to the shrinker and IdleVms::reclaim scan target.
+        // Private commitments may exceed the fixed pin limit without triggering any
+        // 50%-RAM speculative scan; only real headroom shortfalls or OS shrinker demand reclaim.
         let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let page = chip::PAGE_SIZE as u64;
         let private = ok!(gem::MemReservation::private(&ledger, client, &file, 1));
         eqs!(gem::MemReservation::private(&ledger, page, &file, 1).err() => Some(ENOMEM),
-            ledger.scan_target(client) => 0);
+            ledger.held_bytes() => 0);
         private.update_held(ram / 2);
-        eqs!(ledger.held_bytes() => ram / 2, ledger.scan_target(0) => 0,
-            ledger.scan_target(page) => page);
+        eqs!(ledger.held_bytes() => ram / 2);
         private.set_madv_locked(1);
         eqs!(file.purgeable() => ram / 2);
         private.update_held(0);
@@ -5387,15 +5477,23 @@ mod tests {
             gem::Ledger::new(67 * mib, 50 * mib).with_private_heap(100 * mib), GFP_KERNEL));
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
-        let grow = |file, bytes, free| gem::MemReservation::grown(&ledger, bytes, file, || free);
+        let grow = |file, bytes, free| {
+            gem::MemReservation::grown(&ledger, bytes, file, || gem::MemHeadroom {
+                avail: free,
+                swap_free: 0,
+                evictable_anon: 0,
+            })
+        };
         let own = ok!(gem::MemReservation::user(&ledger, 20 * mib, &a));
-        let first = ok!(grow(&a, 30 * mib, 0));
+        // Even below 50% RAM, physical headroom is enforced: avail=0 refuses 30 MiB.
+        eqs!(grow(&a, 30 * mib, 0).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        let first = ok!(grow(&a, 30 * mib, 40 * mib));
         eqs!((a.grown(), a.unreclaimable()) => (30 * mib, 20 * mib),
             ledger.totals() => (20 * mib, 30 * mib));
         /* Past half of RAM in all, a large one must leave the reserve of 3 MiB. */
-        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
         let second = ok!(grow(&a, 20 * mib, 100 * mib));
-        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
+        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 3);
         /* The reserve is for a small client, as far as memory is there at all. */
         eqs!(grow(&b, 2 * mib, 2 * mib - 1).err() => Some(ENOMEM),
             grow(&b, 4 * mib, 6 * mib).err() => Some(ENOMEM));
@@ -9470,11 +9568,11 @@ mod tests {
             empty.stages => [stg(0x54b, 122), stg(0x54b, 122)],
             (empty.minimum_bytes, empty.ideal_bytes) => (mib(44), mib(72)),
             (max_e.minimum_bytes, max_e.ideal_bytes) => (mib(88), mib(144)),
-            fits(&chip::M5_J716C, 1024) => Err(ENOMEM),
         );
         checks!(
             fits(&chip::M5_J714, 18).is_ok(), fits(&chip::M5_J714, 1024).is_ok(),
-            fits(&chip::M5_J716C, 18).is_ok(),
+            fits(&chip::M5_J716C, 18).is_ok(), fits(&chip::M5_J716C, 1024).is_ok(),
+            fits(&chip::M5_J775D, 1023).is_ok(),
         );
         let vtx = |p, s| Ok(RenderProgram::Vertex(FragmentStorage {
             primary_bytes: p, secondary_bytes: s, ..Default::default()
@@ -18077,23 +18175,23 @@ mod tests {
             V27_2PState {
                 freq_hz: 396_000_000,
                 pwr_mw: 1000,
-                volt_mv: [600, 600, 0, 0],
+                volt_mv: [600, 600, 0, 0, 0, 0, 0, 0],
                 volt_count: 2,
-                sram_mv: [750, 750, 0, 0],
+                sram_mv: [750, 750, 0, 0, 0, 0, 0, 0],
             },
             V27_2PState {
                 freq_hz: 660_000_000,
                 pwr_mw: 3000,
-                volt_mv: [680, 680, 0, 0],
+                volt_mv: [680, 680, 0, 0, 0, 0, 0, 0],
                 volt_count: 2,
-                sram_mv: [750, 750, 0, 0],
+                sram_mv: [750, 750, 0, 0, 0, 0, 0, 0],
             },
             V27_2PState {
                 freq_hz: 1_398_000_000,
                 pwr_mw: 11000,
-                volt_mv: [980, 980, 0, 0],
+                volt_mv: [980, 980, 0, 0, 0, 0, 0, 0],
                 volt_count: 2,
-                sram_mv: [980, 980, 0, 0],
+                sram_mv: [980, 980, 0, 0, 0, 0, 0, 0],
             },
         ];
         let pwr = V27_2PowerParams {
@@ -18354,16 +18452,16 @@ mod tests {
             v27_2_root::V27_2PState {
                 freq_hz: 396_000_000,
                 pwr_mw: 1000,
-                volt_mv: [600, 0, 0, 0],
+                volt_mv: [600, 0, 0, 0, 0, 0, 0, 0],
                 volt_count: 1,
-                sram_mv: [0; 4],
+                sram_mv: [0; v27_2_root::V27_2_MAX_VOLT_RAILS],
             },
             v27_2_root::V27_2PState {
                 freq_hz: 1_398_000_000,
                 pwr_mw: 11000,
-                volt_mv: [980, 0, 0, 0],
+                volt_mv: [980, 0, 0, 0, 0, 0, 0, 0],
                 volt_count: 1,
-                sram_mv: [0; 4],
+                sram_mv: [0; v27_2_root::V27_2_MAX_VOLT_RAILS],
             },
         ];
         let mut raw = [0u8; 16];
@@ -18380,6 +18478,239 @@ mod tests {
         /* Frequency mismatch rejects table. */
         raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
         assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
+    }
+
+    #[test]
+    fn test_tier3_opp_table_takes_8_rails() {
+        use v27_2_root::V27_2_MAX_VOLT_RAILS;
+
+        /* As `aurora_shim_of_read_v27_2_opps`: refuse a row wider than `max_cells`. */
+        let table = |rails: usize| {
+            v27_2_dt::read_opp_table(4, move |hz, pwr_mw, volt_mv, cells, max_cells| {
+                if rails > max_cells || volt_mv.len() < hz.len() * max_cells {
+                    return -22;
+                }
+                for i in 0..2 {
+                    hz[i] = 396_000_000 * (i as u64 + 1);
+                    pwr_mw[i] = 1000 * (i as u32 + 1);
+                    cells[i] = rails as u32;
+                    for rail in 0..rails {
+                        volt_mv[i * max_cells + rail] = (600 + 100 * i + rail) as u32;
+                    }
+                }
+                2
+            })
+        };
+        for rails in [1, 4, 8] {
+            let states = ok!(table(rails));
+            assert_eq!(states.len(), 2);
+            for (i, st) in states.iter().enumerate() {
+                assert_eq!(st.volt_count, rails);
+                for rail in 0..V27_2_MAX_VOLT_RAILS {
+                    let want = if rail < rails { (600 + 100 * i + rail) as u32 } else { 0 };
+                    assert_eq!(st.volt_mv[rail], want);
+                }
+            }
+        }
+        assert!(table(V27_2_MAX_VOLT_RAILS + 1).is_err());
+    }
+
+    #[test]
+    fn test_tier3_ultra_8_rail_voltage_and_sram() {
+        use v27_2_root::{
+            lookup_v27_2_soc, populate_v27_2_hwdata, put_shared2, SoftF32, V27_2BoardInput,
+            V27_2PState, V27_2PowerParams, HW_PERF_CORE_VOLTAGE_OFF, HW_PERF_LANES,
+            HW_PERF_ROW_STRIDE, HW_PERF_SRAM_VOLTAGE_OFF, SHARED2_BYTES, V27_2_MAX_VOLT_RAILS,
+        };
+
+        assert_eq!(V27_2_MAX_VOLT_RAILS, 8);
+        let freqs = [396_000_000u32, 660_000_000, 1_398_000_000];
+        let mut states = [
+            V27_2PState {
+                freq_hz: freqs[0],
+                pwr_mw: 1000,
+                volt_mv: [600, 604, 608, 612, 620, 624, 628, 636],
+                volt_count: V27_2_MAX_VOLT_RAILS,
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
+            },
+            V27_2PState {
+                freq_hz: freqs[1],
+                pwr_mw: 4000,
+                volt_mv: [680, 684, 688, 692, 700, 704, 708, 720],
+                volt_count: V27_2_MAX_VOLT_RAILS,
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
+            },
+            V27_2PState {
+                freq_hz: freqs[2],
+                pwr_mw: 20000,
+                volt_mv: [940, 945, 950, 955, 965, 970, 975, 995],
+                volt_count: V27_2_MAX_VOLT_RAILS,
+                sram_mv: [0; V27_2_MAX_VOLT_RAILS],
+            },
+        ];
+
+        /* Die-1 rail 7 carries the highest voltage and must drive max_volt_mv() and Shared2. */
+        assert_eq!(states[0].max_volt_mv(), 636);
+        assert_eq!(states[1].max_volt_mv(), 720);
+        assert_eq!(states[2].max_volt_mv(), 995);
+
+        /* Build an 8-rail ADT SRAM table with distinct die-0 (0..4) and die-1 (4..8) values. */
+        let mut raw = [0u8; V27_2_MAX_VOLT_RAILS * 3 * 8];
+        for rail in 0..V27_2_MAX_VOLT_RAILS {
+            for (i, st) in states.iter().enumerate() {
+                let at = (rail * states.len() + i) * 8;
+                let sram_mv = st.volt_mv[rail] + 40 + (rail as u32) * 5;
+                raw[at..at + 4].copy_from_slice(&st.freq_hz.to_le_bytes());
+                raw[at + 4..at + 8].copy_from_slice(&sram_mv.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            ok!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750)),
+            true
+        );
+        for st in &states {
+            for rail in 0..V27_2_MAX_VOLT_RAILS {
+                let expected = st.volt_mv[rail] + 40 + (rail as u32) * 5;
+                assert_eq!(st.sram_mv[rail], expected);
+            }
+        }
+
+        let pwr = V27_2PowerParams {
+            perf_states: &states,
+            perf_base_pstate: 1,
+            perf_max_pstate: 2,
+            min_sram_microvolt: 750_000,
+            max_power_mw: 20000,
+            max_freq_mhz: 1398,
+            power_sample_period: 1,
+            pwr_sample_period_aic_clks: 24_000,
+            pwr_controller_from_dt: true,
+            pwr_filter_time_constant: 20,
+            pwr_integral_gain: SoftF32::from_bits(0x3ca5_9586),
+            pwr_integral_min_clamp: -100,
+            pwr_proportional_gain: SoftF32::from_bits(0x40a9_0fdb),
+            pwr_min_duty_cycle: 40,
+            ppm_filter_time_constant_ms: 10,
+            ppm_ki: SoftF32::from_bits(0x3f00_0000),
+            ppm_kp: SoftF32::from_bits(0x3f80_0000),
+            perf_tgt_utilization: 80,
+            perf_boost_min_util: 90,
+            perf_boost_ce_step: 10,
+            perf_reset_iters: 4,
+            perf_filter_drop_threshold: 50,
+            perf_filter_time_constant: 8,
+            perf_filter_time_constant2: 16,
+            perf_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            perf_integral_gain2: SoftF32::from_bits(0x3e80_0000),
+            perf_integral_min_clamp: -50,
+            perf_proportional_gain: SoftF32::from_bits(0x3f80_0000),
+            perf_proportional_gain2: SoftF32::from_bits(0x3f40_0000),
+            fast_die0_release_temp_cc: 8000,
+            fast_die0_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            fast_die0_proportional_gain: SoftF32::from_bits(0x4000_0000),
+            avg_power_target_filter_tc: 4,
+            avg_power_filter_tc_ms: 10,
+            avg_power_ki_only: SoftF32::from_bits(0x3f00_0000),
+            avg_power_kp: SoftF32::from_bits(0x3f80_0000),
+            avg_power_min_duty_cycle: 40,
+            se_filter_time_constant: 4,
+            se_filter_time_constant_1: 8,
+            se_ki: SoftF32::from_bits(0x3f00_0000),
+            se_ki_1: SoftF32::from_bits(0x3e80_0000),
+            se_kp: SoftF32::from_bits(0x3f80_0000),
+            se_kp_1: SoftF32::from_bits(0x3f40_0000),
+            se_reset_criteria: 2,
+            power_zones: &[],
+            aux_cs: None,
+            aux_afr: None,
+        };
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+
+        for (chip_id, cores, wide, id18, id_cl) in [
+            (0x6002u32, 64u32, 0xffff_ffff_ffff_ffffu128, 0x0264_0200u32, 0x0080_2311u32),
+            (0x6022, 76, 0x0fff_ffff_ffff_ffff_ffffu128, 0x0224_2412, 0),
+        ] {
+            let soc = ok!(lookup_v27_2_soc(chip_id));
+            let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(chip_id));
+            let board = V27_2BoardInput {
+                soc,
+                hw_cfg,
+                sgx_base_pa: 0x4_0400_0000,
+                sgx_size: 0x0200_0000,
+                uat_ttb_base: 0x8_0000_0000,
+                gpu_rev_id: v27_2_root::GPU_REV_B1,
+                num_clusters: 8,
+                num_frags: soc.max_num_cores,
+                total_active_cores: cores,
+                core_mask_wide: wide,
+                id_unk18: id18,
+                id_clusters: id_cl,
+                copy_bytes: 0x10000,
+                has_sram_table: true,
+                pwr: &pwr,
+            };
+            let mut hw: KVec<u8> =
+                ok!(KVec::with_capacity(soc.layout.hardware_bytes, GFP_KERNEL));
+            ok!(hw.resize(soc.layout.hardware_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_hwdata(&board, None, &mut hw).is_ok());
+
+            for (i, st) in states.iter().enumerate() {
+                for lane in 0..HW_PERF_LANES {
+                    let row = i * HW_PERF_ROW_STRIDE + lane * 4;
+                    let src = if lane < V27_2_MAX_VOLT_RAILS { lane } else { 0 };
+                    assert_eq!(
+                        rd32(&hw, HW_PERF_CORE_VOLTAGE_OFF + row),
+                        st.volt_mv[src]
+                    );
+                    assert_eq!(
+                        rd32(&hw, HW_PERF_SRAM_VOLTAGE_OFF + row),
+                        st.sram_mv[src]
+                    );
+                }
+            }
+
+            if chip_id == 0x6022 {
+                let mut s2: KVec<u8> = ok!(KVec::with_capacity(SHARED2_BYTES, GFP_KERNEL));
+                ok!(s2.resize(SHARED2_BYTES, 0, GFP_KERNEL));
+                let t1 = ok!(put_shared2(&mut s2, 0, soc, &states));
+                let curve_cfg = soc.shared2_curves.unwrap();
+                let exp_t1_top = 1_000_000_000u64 * u64::from(curve_cfg.t1_coef)
+                    / (u64::from(states[2].freq_hz / 1000) * u64::from(states[2].volt_mv[7]));
+                assert_eq!(t1[2], exp_t1_top as u16);
+            }
+        }
+
+        /* Reject out-of-range rail counts instead of silently truncating. */
+        let mut bad_states = states;
+        bad_states[0].volt_count = V27_2_MAX_VOLT_RAILS + 1;
+        assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut bad_states, 750).is_err());
+
+        let bad_pwr = V27_2PowerParams {
+            perf_states: &bad_states,
+            ..pwr
+        };
+        let soc = ok!(lookup_v27_2_soc(0x6022));
+        let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(0x6022));
+        let bad_board = V27_2BoardInput {
+            soc,
+            hw_cfg,
+            sgx_base_pa: 0x4_0400_0000,
+            sgx_size: 0x0200_0000,
+            uat_ttb_base: 0x8_0000_0000,
+            gpu_rev_id: v27_2_root::GPU_REV_B1,
+            num_clusters: 8,
+            num_frags: soc.max_num_cores,
+            total_active_cores: 76,
+            core_mask_wide: 0x0fff_ffff_ffff_ffff_ffffu128,
+            id_unk18: 0x0224_2412,
+            id_clusters: 0,
+            copy_bytes: 0x10000,
+            has_sram_table: true,
+            pwr: &bad_pwr,
+        };
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(soc.layout.hardware_bytes, GFP_KERNEL));
+        ok!(hw.resize(soc.layout.hardware_bytes, 0, GFP_KERNEL));
+        assert!(populate_v27_2_hwdata(&bad_board, None, &mut hw).is_err());
     }
 
     #[test]
@@ -21687,9 +22018,57 @@ mod tests {
             tbl.slot(4) => IdleFlSlot::Inactive,
         );
 
+        /* clear_non_posting clears Armed/Queued/Posted while preserving Posting exclusion. */
+        let e5 = entry(10, 11, 15, 7, 9, 9);
+        let e6 = entry(12, 13, 17, 8, 12, 12);
+        let e7 = entry(14, 15, 19, 9, 15, 15);
+        let e8 = entry(16, 17, 21, 10, 18, 18);
+        tbl.arm(5, e5);
+        tbl.arm(6, e6);
+        tbl.arm(7, e7);
+        tbl.arm(8, e8);
+        checks!(tbl.queue_armed_if(|q| q == 11 || q == 13 || q == 15));
+        eqs!(
+            tbl.begin_next_queued() => Some((5, e5)),
+            tbl.begin_next_queued() => Some((6, e6)),
+        );
+        tbl.finish_posting(5, Some(77));
+        /* Slot 5: Posted, Slot 6: Posting, Slot 7: Queued, Slot 8: Armed. */
+        tbl.clear_non_posting();
+        eqs!(
+            tbl.slot(5) => IdleFlSlot::Inactive,
+            tbl.slot(6) => IdleFlSlot::Posting,
+            tbl.slot(7) => IdleFlSlot::Inactive,
+            tbl.slot(8) => IdleFlSlot::Inactive,
+            tbl.begin_next_queued() => None,
+            tbl.claim_fast(6) => IdleFlClaim::WaitPosting,
+            tbl.slot(6) => IdleFlSlot::Posting,
+        );
+        checks!(tbl.has_pending());
+        tbl.finish_posting(6, None);
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
+        /* Posting that published before fail-stop still clears cleanly via clear_slot. */
+        tbl.arm(6, e6);
+        checks!(tbl.queue_armed_if(|q| q == 13));
+        eqs!(tbl.begin_next_queued() => Some((6, e6)));
+        tbl.clear_non_posting();
+        eqs!(tbl.claim_fast(6) => IdleFlClaim::WaitPosting);
+        tbl.finish_posting(6, Some(99));
+        eqs!(tbl.slot(6) => IdleFlSlot::Posted { posted_seq: 99 });
+        tbl.clear_slot(6);
+        eqs!(
+            tbl.slot(6) => IdleFlSlot::Inactive,
+            tbl.claim_fast(6) => IdleFlClaim::StillActive,
+        );
+
         /* clear_slot and clear_all reset slots cleanly. */
         tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
-        tbl.arm(5, entry(10, 11, 15, 7, 9, 9));
+        tbl.arm(5, e5);
         tbl.clear_slot(1);
         eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
         tbl.clear_all();
@@ -22982,6 +23361,241 @@ mod tests {
         }
     }
 
+    /// Warm profile upgrades and light-to-heavy GPU transitions on M5 Pro/Max/Ultra must not
+    /// stay trapped at a low 40 W ceiling once cooling or workload headroom increases.
+    #[test]
+    fn test_m5_thermal_ceiling_recovery() {
+        use fw::{M5PowerProfile::{Balanced, LowPower, Performance}, M5ThermalState};
+
+        const T: u64 = 1_000_000_000;
+        const TARGET: Option<i32> = Some(100_000);
+        const MAX_MW: u32 = 196_098;
+
+        /* 1. Warm upgrade LowPower (25 W) -> Performance while temp = 98 C (< target):
+         *    budget unlocks to MAX_MW immediately instead of re-latching a 40 W ceiling. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=16u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 25_000, false, 30_000, LowPower, Some(98_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live <= 30_000);
+        let (upg_pub, upg_fan) = st.step(
+            TARGET, live, MAX_MW, 25_000, false, 0, Performance, Some(98_000), false, 17 * T,
+        );
+        eqs!(upg_pub => Some(MAX_MW));
+        checks!(upg_fan.is_some_and(|f| f.permille == 1000));
+        live = MAX_MW;
+        /* Next tick sees the real heavy draw (110 W): ceiling reflects 110 W, not 40 W. */
+        let (next_pub, _) = st.step(
+            TARGET, live, MAX_MW, 110_000, false, 0, Performance, Some(98_000), false, 18 * T,
+        );
+        let next_mw = ok!(next_pub);
+        checks!(st.ceiling_mw() >= 110_000, next_mw >= 66_000);
+
+        /* 2. Warm upgrade Balanced -> Performance while already above target (101 C):
+         *    ceiling unlocks to MAX_MW (never trapped at 60 W), and cooling below target
+         *    climbs smoothly past the old Balanced power. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=20u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, 60_000, false, 0, Balanced, Some(100_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        let pre_upg = live;
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 60_000, false, 0, Performance, Some(101_000), false, 21 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => i64::from(MAX_MW));
+        for i in 22..=120u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(live > pre_upg + 30_000);
+
+        /* 3. CPU-heated die / light-to-heavy GPU transition (15 W draw hits 96 C -> latches
+         *    40 W ceiling, then GPU ramps heavy while die stays at 95 C >= 93 C release):
+         *    ceiling_mw and budget must climb past 80 W instead of pinning at 40 W. */
+        let mut st = M5ThermalState::new();
+        let mut live = MAX_MW;
+        for i in 1..=4u64 {
+            let _ = st.step(
+                TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(94_000), false, i * T,
+            );
+        }
+        if let Some(b) = st.step(
+            TARGET, live, MAX_MW, 15_000, false, 0, Performance, Some(96_000), false, 5 * T,
+        ).0 {
+            live = b;
+        }
+        eqs!(st.ceiling_mw() => 40_000);
+        for i in 6..=150u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(95_000), false, i * T,
+            ).0 {
+                live = b;
+            }
+        }
+        checks!(st.ceiling_mw() > 80_000, live > 80_000);
+        /* Dropping below target - 7 C (93 C) releases back to MAX_MW. */
+        let mut released = false;
+        for i in 151..=160u64 {
+            if let Some(b) = st.step(
+                TARGET, live, MAX_MW, live, false, 0, Performance, Some(92_000), false, i * T,
+            ).0 {
+                live = b;
+                if live == MAX_MW {
+                    released = true;
+                    break;
+                }
+            }
+        }
+        checks!(released);
+    }
+
+    /// `SignalBatch` defers `dma_fence_signal` and `SksmQos::complete` until `flush()`,
+    /// and cleanly splits bursts larger than `SIGNAL_BATCH_SIZE` across multiple passes.
+    #[test]
+    fn test_signal_batch_defers_signaling_and_qos() {
+        use fence::{FwTimes, SignalBatch, SIGNAL_BATCH_SIZE};
+        use kernel::dma_fence::RawDmaFence;
+        use qos::{QosOwner, SksmQos};
+
+        let qos = ok!(kernel::sync::Arc::pin_init(SksmQos::new(), GFP_KERNEL));
+        let mut table = kbuf!(0x1000);
+        qos.set_table(table.as_mut_ptr());
+        let slot = stamp_slot!(44);
+        let owner = [QosOwner { qid: 44, qos: 44, dm: 2 }];
+
+        let ticks = [100u64, 250, 0, 0];
+        let mut prep = ok!(slot.prepare(true));
+        let (f1, s1) = ok!(slot.push_full(&mut prep, None, FwTimes::M5Compute([100, 250])));
+        checks!(qos.publish(&owner, 0x1234_0000, 3, 0x2000), slot.set_qos(s1, &qos, &owner));
+        let mut prep2 = ok!(slot.prepare(true));
+        let (f2, s2) = ok!(slot.push_full(&mut prep2, None, FwTimes::M5Render(ticks.as_ptr())));
+        checks!(qos.publish(&owner, 0x1234_0000, 3, 0x2000), slot.set_qos(s2, &qos, &owner));
+
+        let mut batch = SignalBatch::new();
+        let mut passes = 0u32;
+        let (retired, more) = slot.retire_hardirq_into(s2, 1, &mut batch, |_, _, _| {
+            passes += 1;
+        });
+        /* Slot ring retired and fw_times consumed, but neither fences nor QoS flushed yet. */
+        eqs!(
+            retired => 2, more => false, passes => 2, slot.in_flight() => 0,
+            batch.len() => 2, batch.qos_len() => 2,
+            qos_row(&table, 44) => [44, 3],
+        );
+        checks!(!shim::fence_is_signaled(f1.raw()), !shim::fence_is_signaled(f2.raw()));
+
+        /* Flushing strictly outside slot locks completes QoS and signals all fences. */
+        batch.flush();
+        eqs!(batch.len() => 0, batch.qos_len() => 0, qos_row(&table, 44) => [0xff, 0]);
+        checks!(shim::fence_is_signaled(f1.raw()), shim::fence_is_signaled(f2.raw()));
+
+        /* Burst exceeding SIGNAL_BATCH_SIZE splits cleanly across two flushes. */
+        let total = SIGNAL_BATCH_SIZE + 8;
+        let mut fences = ok!(KVec::with_capacity(total, GFP_KERNEL));
+        let mut last_s = 0u64;
+        for _ in 0..total {
+            let (f, s) = ok!(slot.push(true));
+            ok!(fences.push(f, GFP_KERNEL));
+            last_s = s;
+        }
+        let (r1, more1) = slot.retire_hardirq_into(last_s, 2, &mut batch, |_, _, _| {});
+        eqs!(r1 as usize => SIGNAL_BATCH_SIZE, more1 => true, batch.len() => SIGNAL_BATCH_SIZE);
+        checks!(batch.is_full());
+        batch.flush();
+        let (r2, more2) = slot.retire_hardirq_into(last_s, 2, &mut batch, |_, _, _| {});
+        eqs!(r2 as usize => 8, more2 => false, batch.len() => 8, slot.in_flight() => 0);
+        batch.flush();
+        checks!(fences.iter().all(|f| shim::fence_is_signaled(f.raw())));
+    }
+
+    /// `M5EffortFastpath` serves steady-state queries lock-free and falls back on every
+    /// bound, waiter, hold-expiry, refresh, or invalidation edge.
+    #[test]
+    fn test_m5_effort_fastpath_transitions() {
+        use power::{
+            m5_submission_effort, M5Effort, M5EffortFastpath, EFFORT_FASTPATH_REFRESH_NS,
+            EFFORT_IDLE_HOLD_NS, FULL_EFFORT,
+        };
+
+        let mut st = M5Effort::new();
+        let fast = M5EffortFastpath::new();
+        let slow = |st: &mut M5Effort,
+                    fast: &M5EffortFastpath,
+                    now: u64,
+                    bound: bool,
+                    w: (u32, u64),
+                    cw: (u32, u64)| {
+            st.note_bound(bound);
+            st.note_waiters(now, w);
+            st.note_compute_waiters(now, cw);
+            let eff = m5_submission_effort(true, st);
+            st.note_published(eff);
+            let until = st.fastpath_valid_until(now, eff, w, cw);
+            fast.publish(eff, until, w.1, cw.1, bound);
+            (eff, w.1)
+        };
+
+        /* Cold cache misses. */
+        eqs!(fast.try_fast(1_000, false, (0, 0), (0, 0)) => None);
+
+        /* Light steady state (effort = 0): hits lock-free, misses on bound or any waiter. */
+        eqs!(slow(&mut st, &fast, 1_000, false, (0, 0), (0, 0)) => (0, 0));
+        eqs!(
+            fast.try_fast(2_000, false, (0, 0), (0, 0)) => Some((0, 0)),
+            fast.try_fast(2_000, true, (0, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (1, 0), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 1), (0, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (1, 0)) => None,
+            fast.try_fast(2_000, false, (0, 0), (0, 1)) => None,
+        );
+
+        /* Sustained GPU bound steady state: hits until bound drops or a waiter appears. */
+        eqs!(slow(&mut st, &fast, 10_000, true, (0, 0), (0, 0)) => (FULL_EFFORT, 0));
+        eqs!(
+            fast.try_fast(1_000_000_000, true, (0, 0), (0, 0)) => Some((FULL_EFFORT, 0)),
+            fast.try_fast(1_000_000_000, false, (0, 0), (0, 0)) => None,
+            fast.try_fast(1_000_000_000, true, (0, 1), (0, 0)) => None,
+        );
+
+        /* Waiter hold window: hits strictly before expiry and misses at exact expiry. */
+        let t0 = 100_000_000u64;
+        eqs!(slow(&mut st, &fast, t0, false, (0, 1), (0, 0)) => (FULL_EFFORT, 1));
+        eqs!(
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS - 1, false, (0, 1), (0, 0))
+                => Some((FULL_EFFORT, 1)),
+            fast.try_fast(t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => None,
+        );
+        eqs!(slow(&mut st, &fast, t0 + EFFORT_IDLE_HOLD_NS, false, (0, 1), (0, 0)) => (0, 1));
+
+        /* Continuous blocked waiter: hits for REFRESH_NS then misses to refresh last_wait_ns. */
+        let t1 = 200_000_000u64;
+        eqs!(slow(&mut st, &fast, t1, false, (1, 2), (0, 0)) => (FULL_EFFORT, 2));
+        eqs!(
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS - 1, false, (1, 2), (0, 0))
+                => Some((FULL_EFFORT, 2)),
+            fast.try_fast(t1 + EFFORT_FASTPATH_REFRESH_NS, false, (1, 2), (0, 0)) => None,
+        );
+
+        /* Invalidation forces slow path. */
+        fast.invalidate();
+        eqs!(fast.try_fast(t1 + 1, false, (1, 2), (0, 0)) => None);
+    }
+
     #[test]
     fn test_debugfs_power_offsets_and_buffer_helpers() {
         eqs!(
@@ -23853,5 +24467,537 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_pending_fences_capture_take_and_clear() {
+        use kernel::dma_fence::RawDmaFence;
+        let comp_slot = stamp_slot!(26, 0);
+        let rend_slot = stamp_slot!(27, 0);
+        let foreign_slot = stamp_slot!(28, 0);
+        let (fc, sc) = ok!(comp_slot.push(true));
+        let (fr, sr) = ok!(rend_slot.push(false));
+        let (ff, sf) = ok!(foreign_slot.push(true));
+
+        let mut pf = queue::PendingFences::empty();
+        assert!(pf.take().is_none());
+
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        let (comp, rend, foreign) = ok!(pf.take());
+        assert!(pf.take().is_none());
+        eqs!(
+            comp[0].as_ref().map(|f| f.raw()) => Some(fc.raw()),
+            rend[0].as_ref().map(|f| f.raw()) => Some(fr.raw()),
+            foreign[0].as_ref().map(|f| f.raw()) => Some(ff.raw()),
+        );
+        drop((comp, rend, foreign));
+
+        // Contrasting error/rollback path: clear() drops all captured references immediately.
+        pf.capture(
+            [Some(fc.clone()), None, None],
+            [Some(fr.clone()), None],
+            [Some(ff.clone()), None, None],
+        );
+        pf.clear();
+        assert!(pf.take().is_none());
+        eqs!(
+            comp_slot.retire_hardirq(sc, 1) => 1,
+            rend_slot.retire_hardirq(sr, 1) => 1,
+            foreign_slot.retire_hardirq(sf, 1) => 1,
+        );
+        // SAFETY: local `Fence` handles are live for the duration of this test.
+        unsafe {
+            eqs!(
+                (*fc.raw()).refcount.refcount.refs.counter => 1,
+                (*fr.raw()).refcount.refcount.refs.counter => 1,
+                (*ff.raw()).refcount.refcount.refs.counter => 1,
+            );
+        }
+    }
+
+    #[test]
+    fn test_timeline_burst_gc_and_multileaf_progress_order() {
+        use kernel::dma_fence::{FenceChain, RawDmaFence};
+        let slot_a = stamp_slot!(29, 0);
+        let slot_b = stamp_slot!(30, 0);
+        let (w0, c0) = shim::out_waiters();
+
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+
+        // 1) Multi-leaf M5 anchor over final_fence: completed_timeline must already reflect
+        //    point 1 as soon as anchor_fence signals, without false waiter counting.
+        let (fa1, sa1) = ok!(slot_a.push(true));
+        let (fb1, sb1) = ok!(slot_b.push(false));
+        let leaves = [fa1.raw(), fb1.raw()];
+        let final_fence = ok!(shim::OutFence::new()).arm(&leaves, None);
+        let anchor_fence = ok!(shim::OutFence::new()).arm_exported(
+            &[final_fence.raw()], None, false,
+        );
+        so.add_point(ok!(FenceChain::new()), &anchor_fence, 1);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &so, &anchor_fence, &final_fence, 1);
+        let prev_head = ok!(so.fence_get());
+        let scope_prev = ok!(tl.scope_prev(&prev_head));
+        let (fa2, sa2) = ok!(slot_a.push(true));
+        let scope_next = ok!(shim::OutFence::new()).arm_exported(
+            &[scope_prev.raw(), fa2.raw()], None, false,
+        );
+        eqs!(shim::out_waiters() => (w0, c0));
+        // SAFETY: `anchor_fence` is a live `dma_fence` reference owned by this test.
+        unsafe { kernel::bindings::dma_fence_enable_signaling(anchor_fence.raw()) };
+        eqs!(shim::out_waiters() => (w0 + 1, c0 + 1));
+
+        eqs!(slot_a.retire_hardirq(sa1, 1) => 1);
+        assert!(!shim::fence_is_signaled(anchor_fence.raw()));
+        eqs!(slot_b.retire_hardirq(sb1, 1) => 1);
+        ok!(shim::fence_wait(anchor_fence.raw(), 1000));
+        eqs!(shim::out_waiters() => (w0, c0 + 1), page.completed_timeline => 1);
+        eqs!(slot_a.retire_hardirq(sa2, 1) => 1);
+        ok!(shim::fence_wait(scope_next.raw(), 1000));
+        drop((anchor_fence, final_fence, prev_head, scope_prev, scope_next, fa1, fb1, fa2));
+
+        // 2) Unsignaled submit burst (40 queued arms) followed by retirement: rate-limited GC
+        //    still collects every signaled inner_chain link on the next arm after completions.
+        let mut page_burst = uapi::drm_aurora_queue_progress {
+            ring_cons: 0, pad: 0, completed_timeline: 0,
+        };
+        let so_b = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        // SAFETY: `page_burst` outlives `tl_b` and `tl_b.detach()` runs before `page_burst` drops.
+        let tl_b = ok!(unsafe {
+            shim::ProgressTimeline::new(&raw mut page_burst.completed_timeline)
+        });
+        let (f_first, _s_first) = ok!(slot_a.push(true));
+        let mut last_stamp = 0u64;
+        {
+            let a1 = ok!(shim::OutFence::new()).arm_exported(&[f_first.raw()], None, true);
+            so_b.add_point(ok!(FenceChain::new()), &a1, 1);
+            tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a1, &f_first, 1);
+        }
+        for pt in 2u64..=40 {
+            let (fk, sk) = ok!(slot_a.push(true));
+            last_stamp = sk;
+            let ak = ok!(shim::OutFence::new()).arm_exported(&[fk.raw()], None, true);
+            so_b.add_point(ok!(FenceChain::new()), &ak, pt);
+            tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &ak, &fk, pt);
+        }
+        eqs!(slot_a.retire_hardirq(last_stamp, 1) => 40);
+        eqs!(page_burst.completed_timeline => 40);
+        // One more arm after done_seq advanced must GC the entire signaled inner_chain.
+        let (f41, s41) = ok!(slot_a.push(true));
+        let a41 = ok!(shim::OutFence::new()).arm_exported(&[f41.raw()], None, true);
+        so_b.add_point(ok!(FenceChain::new()), &a41, 41);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a41, &f41, 41);
+        // SAFETY: `f_first` is a live `dma_fence` reference owned by this test.
+        let first_refs = unsafe { (*f_first.raw()).refcount.refcount.refs.counter };
+        eqs!(first_refs => 1);
+        eqs!(slot_a.retire_hardirq(s41, 1) => 1);
+        ok!(shim::fence_wait(a41.raw(), 1000));
+
+        // 3) Out-of-order completion (point 43 completes before point 42): done_seq advances on
+        //    the out-of-order completion and timeline completes cleanly once point 42 finishes.
+        let (f42, s42) = ok!(slot_b.push(false));
+        let (f43, s43) = ok!(slot_a.push(true));
+        let a42 = ok!(shim::OutFence::new()).arm_exported(&[f42.raw()], None, false);
+        so_b.add_point(ok!(FenceChain::new()), &a42, 42);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a42, &f42, 42);
+        let a43 = ok!(shim::OutFence::new()).arm_exported(&[f43.raw()], None, true);
+        so_b.add_point(ok!(FenceChain::new()), &a43, 43);
+        tl_b.arm_syncobj(ok!(shim::TimelineNode::new()), &so_b, &a43, &f43, 43);
+        eqs!(slot_a.retire_hardirq(s43, 1) => 1);
+        ok!(shim::fence_wait(a43.raw(), 1000));
+        eqs!(page_burst.completed_timeline => 41);
+        eqs!(slot_b.retire_hardirq(s42, 1) => 1);
+        ok!(shim::fence_wait(a42.raw(), 1000));
+        eqs!(page_burst.completed_timeline => 43);
+
+        tl_b.detach();
+        tl.detach();
+    }
+
+    #[test]
+    fn test_va_arena_bottom_up_top_down_and_stats() {
+        use target::{PoolArenaStats, VaArena};
+        let pg = chip::PAGE_SIZE as u64;
+        let mib = 1u64 << 20;
+        let base = 0x84_0000_0000u64;
+        let span = 8 * mib;
+        let mut a = VaArena::new(base, base + span);
+        eqs!(
+            a.bytes() => span,
+            a.used_bytes() => 0,
+            a.count() => 0,
+            a.largest_free() => span,
+            a.try_alloc_top(0, pg) => Err(EINVAL),
+            a.try_alloc_top(pg + 1, pg) => Err(EINVAL),
+            a.try_alloc_top(pg, pg / 2) => Err(EINVAL),
+            a.try_alloc_top(pg, 3 * pg) => Err(EINVAL),
+        );
+
+        // Render pools allocate bottom-up; grown compute pools allocate top-down.
+        let r0 = ok!(ok!(a.try_alloc(mib, pg)));
+        let r1 = ok!(ok!(a.try_alloc(mib, pg)));
+        let c0 = ok!(ok!(a.try_alloc_top(2 * mib, pg)));
+        let c1 = ok!(a.alloc_top(mib, mib));
+        eqs!(
+            r0 => base,
+            r1 => base + mib,
+            c0 => base + 6 * mib,
+            c1 => base + 5 * mib,
+            a.used_bytes() => 5 * mib,
+            a.count() => 4,
+            a.largest_free() => 3 * mib,
+        );
+
+        // Fragmentation and non-page alignment when gap_end is not 1 MiB aligned.
+        let r2 = ok!(ok!(a.try_alloc(2 * mib, pg)));
+        eqs!(r2 => base + 2 * mib, a.largest_free() => mib);
+        let c_small = ok!(ok!(a.try_alloc_top(pg, pg)));
+        eqs!(c_small => base + 5 * mib - pg);
+        // Remaining gap is [base + 4 MiB, base + 5 MiB - pg): < 1 MiB, so 1 MiB alloc fails.
+        eqs!(
+            a.try_alloc(mib, pg) => Ok(None),
+            a.try_alloc_top(mib, pg) => Ok(None),
+            a.alloc(mib, pg) => Err(ENOMEM),
+            a.alloc_top(mib, pg) => Err(ENOMEM),
+            a.largest_free() => mib - pg,
+        );
+
+        // Freeing a middle block creates a 1 MiB hole; both allocators can claim it,
+        // and aligned top-down rounds down cleanly inside the hole.
+        a.free(r1);
+        eqs!(a.count() => 5, a.used_bytes() => 6 * mib + pg, a.largest_free() => mib);
+        let c_mid = ok!(ok!(a.try_alloc_top(mib, mib)));
+        eqs!(c_mid => base + mib, a.count() => 6, a.used_bytes() => 7 * mib + pg);
+
+        // Fill remaining space completely and confirm full-arena None.
+        let fill = ok!(ok!(a.try_alloc(mib - pg, pg)));
+        eqs!(
+            fill => base + 4 * mib,
+            a.used_bytes() => span,
+            a.largest_free() => 0,
+            a.try_alloc(pg, pg) => Ok(None),
+            a.try_alloc_top(pg, pg) => Ok(None),
+        );
+
+        // Multi-arena aggregation and sysfs formatting.
+        let mut b = VaArena::new(0x70_e000_0000, 0x70_e000_0000 + 4 * mib);
+        let _ = ok!(ok!(b.try_alloc(mib, pg)));
+        let stats = PoolArenaStats::from_arenas(&[&a, &b]);
+        eqs!(
+            stats.bytes => 12 * mib,
+            stats.used => 9 * mib,
+            stats.largest_free => 3 * mib,
+            stats.count => 8,
+        );
+        let mut buf = [0u8; 256];
+        let written = {
+            let mut fmt = kernel::str::Formatter::new(&mut buf);
+            ok!(stats.write(&mut fmt));
+            fmt.bytes_written()
+        };
+        let text = ok!(core::str::from_utf8(&buf[..written]));
+        checks!(
+            text.contains("pool_arena_bytes "),
+            text.contains("pool_arena_used "),
+            text.contains("pool_arena_largest_free "),
+            text.contains("pool_arena_count 8"),
+        );
+
+        // Empty arena (0..0) safely refuses allocations without underflow.
+        let mut empty = VaArena::new(0, 0);
+        eqs!(
+            empty.bytes() => 0,
+            empty.used_bytes() => 0,
+            empty.count() => 0,
+            empty.largest_free() => 0,
+            empty.try_alloc(pg, pg) => Ok(None),
+            empty.try_alloc_top(pg, pg) => Ok(None),
+        );
+    }
+
+    #[test]
+    fn test_va_before_pages_contract() {
+        use kernel::sync::Arc;
+        use target::VaArena;
+        let pg = chip::PAGE_SIZE as u64;
+        let mib = 1u64 << 20;
+        let ledger = ok!(Arc::new(
+            gem::Ledger::new(32 * mib, 16 * mib).with_private_heap(64 * mib),
+            GFP_KERNEL,
+        ));
+        let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
+        let mut arena = VaArena::new(0x84_0000_0000, 0x84_0000_0000 + 2 * mib);
+
+        // Fill the VA arena completely.
+        let held = ok!(ok!(arena.try_alloc(2 * mib, pg)));
+        eqs!(arena.used_bytes() => 2 * mib, arena.count() => 1);
+
+        // Simulate GrownObj::alloc VA-before-pages ordering: VA reservation happens first,
+        // so a full arena returns ENOSPC without charging the ledger or allocating pages.
+        let mut charged_or_allocated = false;
+        let va_res: Result<u64> = arena.try_alloc_top(mib, pg).and_then(|v| v.ok_or(ENOSPC));
+        let full_res: Result<gem::MemReservation> = va_res.and_then(|va| {
+            charged_or_allocated = true;
+            let res = gem::MemReservation::grown(&ledger, mib, &file, || gem::MemHeadroom {
+                avail: 64 * mib,
+                swap_free: 0,
+                evictable_anon: 0,
+            });
+            if res.is_err() {
+                arena.free(va);
+            }
+            res
+        });
+        eqs!(
+            full_res.err() => Some(ENOSPC),
+            charged_or_allocated => false,
+            ledger.totals() => (0, 0),
+            ledger.refused_count() => 0,
+        );
+
+        // Once VA is free, if charging fails (exceeds client_limit), the reserved VA is released.
+        arena.free(held);
+        let va = ok!(ok!(arena.try_alloc_top(mib, pg)));
+        eqs!(arena.count() => 1, arena.used_bytes() => mib);
+        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || gem::MemHeadroom {
+            avail: 64 * mib,
+            swap_free: 0,
+            evictable_anon: 0,
+        });
+        if over_charge.is_err() {
+            arena.free(va);
+        }
+        eqs!(
+            over_charge.err() => Some(ENOMEM),
+            arena.count() => 0,
+            arena.used_bytes() => 0,
+            ledger.totals() => (0, 0),
+        );
+    }
+
+    #[test]
+    fn test_unified_m5_pool_window_and_fits() {
+        use resources::PoolGeometry;
+        let gib = 1u64 << 30;
+        eqs!(
+            target::M5_DEFAULT_POOLS => 0x82_0000_0000,
+            target::M5_DEFAULT_POOL_SLOT => 0x1000_0000,
+            target::M5_POOL_ARENA_START => 0x84_0000_0000,
+            target::M5_POOL_ARENA.start => 0x84_0000_0000,
+            target::M5_POOL_ARENA.end => vm::M5_CANONICAL_RESV_END,
+            target::M5_POOL_ARENA.end - target::M5_POOL_ARENA.start => 48 * gib,
+        );
+        checks!(
+            target::M5_DEFAULT_POOLS >= vm::M5_CANONICAL_RESV_START,
+            target::M5_POOL_ARENA.end <= vm::M5_CANONICAL_RESV_END,
+        );
+
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        let m6 = ok!(chip::lookup_by_id(0x8142));
+        let a18 = ok!(chip::lookup_by_id(0x8140));
+        let t6041 = ok!(chip::lookup_by_id(0x6041));
+        let classic = ok!(chip::lookup_by_id(0x8103));
+        eqs!(
+            queue::sksm_pool_windows(m5, 4) => [target::M5_POOL_ARENA, 0..0],
+            queue::sksm_pool_windows(m6, 2) => [target::M5_POOL_ARENA, 0..0],
+            queue::sksm_pool_windows(a18, 2) => target::G17P_POOL_WINDOW,
+            queue::sksm_pool_windows(t6041, 4) => target::G17P_WIDE_POOL_WINDOW,
+            queue::sksm_pool_windows(classic, 1) => [0..0, 0..0],
+        );
+
+        // Max block count on M5 Pro (1024), Max (1024), and Ultra (1023) all fit in 48 GiB.
+        for (board, max_blocks) in [
+            (&chip::M5_J714, 1024usize),
+            (&chip::M5_J716C, 1024usize),
+            (&chip::M5_J775D, 1023usize),
+        ] {
+            let g = ok!(PoolGeometry::g17s(board, max_blocks));
+            ok!(queue::m5_render_pool_fits(&g));
+        }
+        // A geometry larger than 48 GiB is cleanly rejected.
+        let too_big = PoolGeometry {
+            blocks: 4096,
+            block_bytes: 16 << 20, // 64 GiB > 48 GiB
+            directory_entries: 0x20_0000,
+            pages: 0,
+            directory_bytes: 0x100_0000,
+            freelist_bytes: 0x4000,
+        };
+        eqs!(queue::m5_render_pool_fits(&too_big) => Err(ENOMEM));
+    }
+
+    #[test]
+    fn test_sksm_exact_bulk_and_retained_accounting() {
+        use queue::{RendObj, SksmComputeLayout, SksmRenderLayout};
+        let pg = chip::PAGE_SIZE;
+
+        // Render bulk pinned_bytes() must equal the exact sum of every SksmRenderBulk allocation:
+        // state_obj + pb_aux + tvb + target_rec + target + optional fixed rpool.
+        for (pb, g17p_compact, has_gtp, is_hal400, expect_pool) in [
+            (cmd::PbLayout::new(false, 8 << 30), false, false, false, true),
+            (
+                cmd::PbLayout::new(false, 24 << 30).with_wide_render_pool(true),
+                false,
+                true,
+                false,
+                false,
+            ),
+            (cmd::PbLayout::new(true, 16 << 30), false, true, false, false),
+            (cmd::PbLayout::new(true, 24 << 30), false, true, true, false),
+        ] {
+            let lay = SksmRenderLayout::new_for_compact_hal(pb, g17p_compact, has_gtp, is_hal400, 0);
+            let state = lay.range(RendObj::State).1 as usize;
+            let target_rec = lay.range(RendObj::TargetRec).1 as usize;
+            let pool = lay.range(RendObj::Pool).1 as usize;
+            eqs!(pool != 0 => expect_pool);
+            let expected = state + 6 * pg + lay.tvb_bytes() + target_rec + lay.target_bytes() + pool;
+            eqs!(lay.pinned_bytes() => expected);
+            checks!(state > 0 && target_rec > 0);
+        }
+
+        // Compute retained_bytes() with m5_ticks (16 KiB) accounts for ticks exactly.
+        let retained_base = [0x20000usize, 0x100000, 0xc000, 0x4000, 0x80000];
+        let base_sum: u64 = retained_base.iter().map(|&s| s as u64).sum();
+        eqs!(
+            queue::retained_bytes(
+                retained_base.iter().copied(),
+                [None, Some(queue::SKSM_COMP_CFG_BYTES), Some(pg)].into_iter(),
+            ) => base_sum + queue::SKSM_COMP_CFG_BYTES as u64 + pg as u64,
+        );
+
+        // MemReservation::kernel tracks exact alloc and drop without underflow.
+        let ledger = ok!(kernel::sync::Arc::new(
+            gem::Ledger::new(1 << 30, 512 << 20).with_private_heap(2 << 30),
+            GFP_KERNEL,
+        ));
+        let m5_r = SksmRenderLayout::new(cmd::PbLayout::new(true, 16 << 30), 0);
+        let m5_c = SksmComputeLayout::new(true, 32);
+        {
+            let r_charge = gem::MemReservation::kernel(&ledger, m5_r.pinned_bytes() as u64);
+            let c_charge = gem::MemReservation::kernel(&ledger, m5_c.pinned_bytes() as u64);
+            let ticks_charge = gem::MemReservation::kernel(&ledger, pg as u64);
+            eqs!(
+                ledger.totals().1 => m5_r.pinned_bytes() as u64
+                    + m5_c.pinned_bytes() as u64
+                    + pg as u64,
+            );
+            drop(c_charge);
+            eqs!(ledger.totals().1 => m5_r.pinned_bytes() as u64 + pg as u64);
+            drop((r_charge, ticks_charge));
+        }
+        eqs!(ledger.totals() => (0, 0));
+    }
+
+    #[test]
+    fn test_render_pair_readiness_fallback_and_burst_demand() {
+        use queue::{
+            independent_render_burst as irb, render_pair, render_sibling_demand,
+            sksm_render_pair_ready, usable_render_pairs,
+        };
+
+        // Single readiness predicate checks every required render backing resource.
+        checks!(
+            sksm_render_pair_ready(true, true, false, false, true),
+            sksm_render_pair_ready(true, true, true, true, true),
+            !sksm_render_pair_ready(false, true, false, false, true),
+            !sksm_render_pair_ready(true, false, false, false, true),
+            !sksm_render_pair_ready(true, true, true, false, true),
+            !sksm_render_pair_ready(true, true, false, false, false),
+        );
+
+        // usable_render_pairs falls back to 1 whenever sibling is unready, unclaimed, or awaited.
+        eqs!(
+            usable_render_pairs(true, false, true) => 2,
+            usable_render_pairs(true, false, false) => 1,
+            usable_render_pairs(false, false, true) => 1,
+            usable_render_pairs(true, true, true) => 1,
+        );
+        let depth = queue::render_depth(true, 2);
+        let pairs = [(depth, 5, true), (0, 0, false)];
+        eqs!(
+            render_pair(&pairs[..usable_render_pairs(true, false, false)], depth, None, true) => 0,
+            render_pair(&pairs[..usable_render_pairs(true, false, false)], depth, Some(1), true) => 0,
+            render_pair(&pairs[..usable_render_pairs(true, false, true)], depth, None, true) => 1,
+        );
+
+        // Demand allocation: idle single render does not trigger pair 1, while an independent
+        // render burst triggers pair 1 immediately even while in_flight_0 == 0 (unbuilt pair 1).
+        let mk = |rseq: u64, prior: u64, att: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            (c.rseq, c.render.ta_prior_render, c.render.frag_prior_render) = (rseq, prior, prior);
+            (c.attachments.ranges[0], c.attachments.count) = ((att, att + 0x1000), 1);
+            c
+        };
+        let single = [mk(11, 1, 0x10_0000)];
+        let burst = [mk(11, 1, 0x10_0000), mk(12, 2, 0x20_0000)];
+        checks!(
+            !irb(&single, 0),
+            !render_sibling_demand(0, false, irb(&single, 0)),
+            irb(&burst, 0),
+            irb(&burst, 1),
+            render_sibling_demand(0, false, irb(&burst, 0)),
+            render_sibling_demand(1, false, false),
+            render_sibling_demand(0, true, false),
+        );
+    }
+
+    #[test]
+    fn test_sksm_pool_reclaim_priority_and_self_vacate() {
+        use queue::{
+            sksm_pool_pressure_pick, sksm_pool_reclaim_action, SksmPoolCandidate,
+            SksmPoolReclaimAction,
+        };
+
+        // Idle siblings ALWAYS outrank idle primaries regardless of timestamp age;
+        // within each tier, the oldest (smallest last_pub_ns) pool wins.
+        let c = |sibling, last_pub_ns, target| SksmPoolCandidate {
+            sibling,
+            last_pub_ns,
+            target,
+        };
+        eqs!(
+            sksm_pool_pressure_pick([
+                c(false, 10, "old_primary"),
+                c(true, 900, "newer_sibling"),
+                c(true, 500, "older_sibling"),
+                c(false, 50, "mid_primary"),
+            ]) => Some("older_sibling"),
+            sksm_pool_pressure_pick([
+                c(false, 300, "primary_render"),
+                c(false, 100, "primary_compute_oldest"),
+                c(false, 200, "primary_render_mid"),
+            ]) => Some("primary_compute_oldest"),
+            sksm_pool_pressure_pick(core::iter::empty::<SksmPoolCandidate<&str>>()) => None,
+        );
+
+        // Unified reclaim action ladder:
+        // - Optional sibling (allow_vacate == false): always Refuse (never evicts primaries).
+        // - Primary (allow_vacate == true): VacateSibling > SelfVacate > VacatePrimary > Wait.
+        for (sib, own, pri) in [
+            (true, true, true),
+            (false, true, true),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            eqs!(
+                sksm_pool_reclaim_action(false, sib, own, pri) => SksmPoolReclaimAction::Refuse,
+            );
+        }
+        eqs!(
+            sksm_pool_reclaim_action(true, true, true, true) => SksmPoolReclaimAction::VacateSibling,
+            sksm_pool_reclaim_action(true, false, true, true) => SksmPoolReclaimAction::SelfVacate,
+            sksm_pool_reclaim_action(true, false, true, false) => SksmPoolReclaimAction::SelfVacate,
+            sksm_pool_reclaim_action(true, false, false, true) => SksmPoolReclaimAction::VacatePrimary,
+            sksm_pool_reclaim_action(true, false, false, false) => SksmPoolReclaimAction::Wait,
+        );
     }
 }
