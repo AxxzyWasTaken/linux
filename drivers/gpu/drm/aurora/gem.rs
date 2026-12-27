@@ -263,6 +263,7 @@ pub(crate) struct Ledger {
     held: AtomicU64,
     pub(crate) reclaimed: AtomicU64,
     pub(crate) restored: AtomicU64,
+    pub(crate) restore_failed: AtomicU64,
     next_scan: AtomicU64,
     /// User objects (stock `user_unreclaimable`).
     user: AtomicU64,
@@ -288,6 +289,7 @@ impl Ledger {
             held: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             restored: AtomicU64::new(0),
+            restore_failed: AtomicU64::new(0),
             next_scan: AtomicU64::new(0),
             user: AtomicU64::new(0),
             user_pinned: AtomicU64::new(0),
@@ -310,6 +312,26 @@ impl Ledger {
             false,
         );
         ENOMEM
+    }
+
+    /// Record a displaced-BO restore failure in `restore_failed` and emit the
+    /// static-key `aurora_restore_failed` tracepoint.
+    pub(crate) fn record_restore_failure(
+        &self,
+        bytes: u64,
+        vm_id: u32,
+        bounded_reclaim: bool,
+        gfp_mask: u32,
+        err: Error,
+    ) {
+        self.restore_failed.fetch_add(1, Ordering::Relaxed);
+        shim::trace_restore_failed(bytes, vm_id, bounded_reclaim, gfp_mask, err.to_errno());
+    }
+
+    /// Number of displaced-BO restore failures recorded on this ledger.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn restore_failed_count(&self) -> u64 {
+        self.restore_failed.load(Ordering::Relaxed)
     }
 
     /// Number of user reservations refused by a limit.
@@ -453,7 +475,8 @@ impl Ledger {
         writeln!(w, "kernel_resident {}", read(&self.kernel))?;
         writeln!(w, "private_held {}", read(&self.held))?;
         writeln!(w, "idle_reclaimed {}", read(&self.reclaimed))?;
-        writeln!(w, "idle_restored {}", read(&self.restored))
+        writeln!(w, "idle_restored {}", read(&self.restored))?;
+        writeln!(w, "restore_failed {}", read(&self.restore_failed))
     }
 
     /// The aggregate limit is a ceiling, not a promise that applications
@@ -570,6 +593,12 @@ fn update_rss(mm: Option<&Mm>, old_bytes: u64, new_bytes: u64) {
 }
 
 impl MemReservation {
+    /// Bytes reserved by this reservation.
+    #[inline]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// No charge: a dma-buf another device exported is charged to its exporter (stock
     /// `Charge::none`, memacct.rs:752-766).
     pub(crate) fn none() -> Self {

@@ -5157,8 +5157,19 @@ pub(crate) const fn compute_fault_pending(
     !(consumed && (target == 0 || witness.wrapping_sub(target) < 0x8000_0000))
 }
 
+impl SksmComputeGraph {
+    fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.grown_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmComputeGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }
@@ -6851,8 +6862,28 @@ impl SksmRenderGraph {
     }
 }
 
+impl SksmRenderGraph {
+    fn reclaimable_scratch_bytes(&self) -> u64 {
+        let mut bytes = self.bulk.as_ref().map_or(0, |b| b._charge.bytes());
+        if let Some(ref p) = self.plan_pool {
+            bytes = bytes.saturating_add(p.obj.mem().size() as u64);
+        }
+        if let Some(ref m) = self.mesh_storage {
+            bytes = bytes.saturating_add(m.mem().size() as u64);
+        }
+        bytes = bytes.saturating_add(self.targets.pinned_bytes());
+        if let Some(tg) = self.tvb_growth.try_lock() {
+            bytes = bytes.saturating_add(
+                (tg.grown as u64).saturating_mul(self.tvb_blk_bytes as u64),
+            );
+        }
+        bytes
+    }
+}
+
 impl PooledGraph for SksmRenderGraph {
     fn warm(&self) -> bool { self.bulk.is_some() }
+    fn warm_bytes(&self) -> u64 { self.bulk.as_ref().map_or(0, |b| b._charge.bytes()) }
     fn named_asid(&self) -> u32 { self.mapped_asid }
     fn firmware_done(&self) -> bool { self.is_drained() }
     fn shrink(&mut self) { self.free_bulk(); }
@@ -10224,8 +10255,9 @@ impl Queue {
         }
     }
 
-    /// Called only with the VM closed to new submissions. A signalled fence
-    /// alone cannot distinguish a successful drain from a reset.
+    /// Strictly read-only non-blocking check that this queue is drained and safe for VM idle
+    /// reclaim. Must never mutate state or schedule background teardown so shrinker `count` has
+    /// zero side effects.
     pub(crate) fn idle_for_reclaim(&self) -> bool {
         let Some(g) = self.inner.try_lock() else { return false };
         if !self.fw.is_healthy() || self.fw.stopped()
@@ -10252,28 +10284,78 @@ impl Queue {
                 && g.backlog.iter().all(|b| b.is_empty())
                 && self.fw.tier3_vm_idle_trylock(self.vm.uid());
         }
-        let idle = g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
+        g.sksm_compute.as_ref().is_none_or(|c| c.is_drained() && c.pool_settled())
             && g.sksm_render.as_ref().is_none_or(|r| r.is_drained() && r.pool_settled())
             && g.sksm_siblings.iter().all(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
             })
             && g.render_sibling.as_ref().is_none_or(|s| {
                 s.slot.in_flight() == 0 && s.graph.is_drained() && s.graph.pool_settled()
-            });
-        if idle {
-            let reclaimable = g.sksm_compute.as_ref().is_some_and(|c| c.bulk.is_some())
-                || g.sksm_siblings.iter().any(|s| s.graph.bulk.is_some())
-                || g.sksm_render.as_ref().is_some_and(|r| {
-                    r.bulk.is_some() || r.grown_tvb_state_trylock().unwrap_or(false)
-                })
-                || g.render_sibling.as_ref().is_some_and(|s| {
-                    s.graph.bulk.is_some() || s.graph.grown_tvb_state_trylock().unwrap_or(false)
-                });
-            if reclaimable {
-                self.request_tvb_pressure_shrink();
+            })
+    }
+
+    /// Read-only non-blocking estimate of reclaimable idle SKSM scratch/pool bytes held by this
+    /// queue (bulk scratch, grown pools, mesh storage, grown targets, and TVB extensions).
+    /// Safe for shrinker `count` with zero side effects.
+    pub(crate) fn reclaimable_scratch_bytes_trylock(&self) -> u64 {
+        if self.spec.is_classic()
+            || self.spec.is_tier3()
+            || !self.fw.is_healthy()
+            || self.fw.stopped()
+            || self.fw.is_classic_recovering()
+            || self.fw.is_sleep_paused_or_parked()
+        {
+            return 0;
+        }
+        let Some(g) = self.inner.try_lock() else { return 0 };
+        if g.destroyed
+            || g.closed != Closed::Open
+            || g.kept_any()
+            || self.stamp_slot.in_flight() != 0
+            || self.render_stamp_slot.in_flight() != 0
+        {
+            return 0;
+        }
+        let mut bytes = 0u64;
+        if let Some(sc) = g.sksm_compute.as_deref() {
+            if sc.is_drained()
+                && sc.pool_settled()
+                && !sc.ctx.killed()
+                && sc.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sc.reclaimable_scratch_bytes());
             }
         }
-        idle
+        for sib in g.sksm_siblings.iter() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sr) = g.sksm_render.as_deref() {
+            if sr.is_drained()
+                && sr.pool_settled()
+                && !sr.ctx.killed()
+                && sr.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sr.reclaimable_scratch_bytes());
+            }
+        }
+        if let Some(sib) = g.render_sibling.as_ref() {
+            if sib.slot.in_flight() == 0
+                && sib.graph.is_drained()
+                && sib.graph.pool_settled()
+                && !sib.graph.ctx.killed()
+                && sib.graph.m5_install_end.is_none()
+            {
+                bytes = bytes.saturating_add(sib.graph.reclaimable_scratch_bytes());
+            }
+        }
+        bytes
     }
 
     pub(crate) fn kick(
@@ -17503,12 +17585,21 @@ impl Queue {
         }
         shim::delayed_work_arm(dwork, delay_ms.max(1));
     }
-    fn request_tvb_pressure_shrink(&self) {
-        self.tvb_pressure_shrink.store(true, Ordering::Release);
+    /// Non-blocking async trigger to reclaim idle SKSM scratch/bulk/TVB backing on this queue.
+    /// Returns `true` when this call newly armed pressure shrink (`false -> true`). Safe in
+    /// direct reclaim context (atomic flag + workqueue kick only, never waits on firmware).
+    pub(crate) fn try_request_tvb_pressure_shrink(&self) -> bool {
+        if self.tvb_pressure_shrink.swap(true, Ordering::AcqRel) {
+            return false;
+        }
         let dwork =
             self.tvb_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx;
         if !dwork.is_null() {
             shim::delayed_work_mod(dwork, 0);
+            true
+        } else {
+            self.tvb_pressure_shrink.store(false, Ordering::Release);
+            false
         }
     }
     fn ledger_pressed(&self) -> bool {
