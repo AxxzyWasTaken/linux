@@ -496,6 +496,9 @@ shim_pass!(
         ctx: *mut ClpcCtx, force_full: bool, boost_busy: bool,
     );
     fn clpc_feed_force_full_mode => aurora_shim_clpc_feed_force_full_mode() -> u32;
+    fn clpc_set_v26_budget => aurora_shim_clpc_set_v26_budget(
+        region_c_budget_ptr: *mut u8, power_state_budget_ptr: *mut u8, max_power_mw: u32,
+    );
     fn clpc_set_busy_exec => aurora_shim_clpc_set_busy_exec(
         ctx: *mut ClpcCtx, permille: u32, exec_permille: u32, max_run_us: u32,
     );

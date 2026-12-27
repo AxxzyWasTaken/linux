@@ -259,6 +259,76 @@ module_param_cb(clpc_max_effort_pct, &aurora_clpc_max_effort_ops,
 MODULE_PARM_DESC(clpc_max_effort_pct,
 		 "Hard ceiling on CLPC GPU effort percent (20..100, default 100; snapped to OPP table entry >= opp01 when effort_table is present, ignored on M5 demand_effort)");
 
+static DEFINE_SPINLOCK(aurora_v26_budget_lock);
+static void *aurora_v26_rc_budget_ptr;
+static void *aurora_v26_ps_budget_ptr;
+static u32 aurora_v26_max_power_mw;
+static unsigned int clpc_gpu_budget_mw;
+
+static void aurora_v26_apply_budget_locked(void)
+{
+	u32 max_mw = aurora_v26_max_power_mw;
+	u32 req = READ_ONCE(clpc_gpu_budget_mw);
+	u32 mw;
+
+	lockdep_assert_held(&aurora_v26_budget_lock);
+	if (!max_mw)
+		return;
+	mw = (req && req < max_mw) ? req : max_mw;
+	if (aurora_v26_rc_budget_ptr) {
+		WRITE_ONCE(*(u32 *)aurora_v26_rc_budget_ptr, cpu_to_le32(mw));
+		aurora_clean_range(aurora_v26_rc_budget_ptr, 4);
+	}
+	if (aurora_v26_ps_budget_ptr) {
+		WRITE_ONCE(*(u32 *)aurora_v26_ps_budget_ptr, cpu_to_le32(mw));
+		aurora_clean_range(aurora_v26_ps_budget_ptr, 4);
+	}
+	aurora_dsb_sy();
+}
+
+static int aurora_clpc_param_set_gpu_budget_mw(const char *val,
+					       const struct kernel_param *kp)
+{
+	unsigned int v;
+	unsigned long flags;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v != 0 && (v < 5000U || v > 200000U))
+		return -EINVAL;
+	WRITE_ONCE(clpc_gpu_budget_mw, v);
+	spin_lock_irqsave(&aurora_v26_budget_lock, flags);
+	aurora_v26_apply_budget_locked();
+	spin_unlock_irqrestore(&aurora_v26_budget_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops aurora_clpc_gpu_budget_ops = {
+	.set = aurora_clpc_param_set_gpu_budget_mw,
+	.get = param_get_uint,
+};
+
+module_param_cb(clpc_gpu_budget_mw, &aurora_clpc_gpu_budget_ops,
+		&clpc_gpu_budget_mw, 0644);
+MODULE_PARM_DESC(clpc_gpu_budget_mw,
+		 "Live T604x v26b123 GPU power budget cap in mW written to RegionC+0x88 and power_state+0x12c (0=calibrated max, 5000..200000)");
+
+void aurora_shim_clpc_set_v26_budget(void *region_c_budget_ptr,
+				     void *power_state_budget_ptr,
+				     u32 max_power_mw)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&aurora_v26_budget_lock, flags);
+	aurora_v26_rc_budget_ptr = region_c_budget_ptr;
+	aurora_v26_ps_budget_ptr = power_state_budget_ptr;
+	aurora_v26_max_power_mw = max_power_mw;
+	if (max_power_mw && (region_c_budget_ptr || power_state_budget_ptr))
+		aurora_v26_apply_budget_locked();
+	spin_unlock_irqrestore(&aurora_v26_budget_lock, flags);
+}
+
 static u32 aurora_clpc_frame_budget_us_val(void)
 {
 	u32 v = READ_ONCE(clpc_frame_budget_us);

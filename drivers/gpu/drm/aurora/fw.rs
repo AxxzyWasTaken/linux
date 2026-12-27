@@ -3339,7 +3339,7 @@ impl kernel::debugfs::Writer for PowerDebugView {
             u8::from(spec.is_j813_forms()),
             u8::from(self.0.gating_held.load(Ordering::Relaxed)),
         )?;
-        if !spec.is_m5_family() {
+        if !spec.is_m5_family() && !spec.is_sksm_v26b123() {
             return Ok(());
         }
         let effort_off = debugfs_effort_offset(spec);
@@ -3358,6 +3358,19 @@ impl kernel::debugfs::Writer for PowerDebugView {
                 (budget_mw, effort)
             };
             writeln!(f, "region_c_budget_mw={} region_c_effort={:#x}", budget_mw, effort)?;
+        }
+        if !spec.is_m5_family() {
+            if !g.status_cfg_ptr.is_null() && g.status_cfg_len >= 0x130 {
+                // SAFETY: `status_cfg_ptr` covers `power_state` WC buffer on v26b123.
+                let (en, tgt) = unsafe {
+                    (
+                        u32::from_le(g.status_cfg_ptr.add(0x128).cast::<u32>().read_volatile()),
+                        u32::from_le(g.status_cfg_ptr.add(0x12c).cast::<u32>().read_volatile()),
+                    )
+                };
+                writeln!(f, "power_state_enable={} power_state_budget_mw={}", en, tgt)?;
+            }
+            return Ok(());
         }
         let [en_off, tgt_off, rsn_off] = m5_status_cfg_target_offsets(spec.is_j813_forms());
         if !g.status_cfg_ptr.is_null() && g.status_cfg_len >= rsn_off + 4 {
@@ -6408,6 +6421,8 @@ pub(crate) struct Firmware {
     sksm_pb_cpu: AtomicU64,
     sksm_bundle_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
+    v26_power_state_cpu: AtomicU64,
+    v26_max_power_mw: AtomicU32,
     m5_status_cfg_cpu: AtomicU64,
     m5_hist_seq: AtomicU32,
     m5_hist_gen: AtomicU32,
@@ -7177,6 +7192,7 @@ impl Firmware {
                 sksm_zero_cpu: AtomicU64::new(0), sksm_csched_va: AtomicU64::new(0), sksm_qos,
                 sksm_pp_cpu: AtomicU64::new(0), sksm_pb_cpu: AtomicU64::new(0),
                 sksm_bundle_cpu: AtomicU64::new(0), sksm_policy_cpu: AtomicU64::new(0),
+                v26_power_state_cpu: AtomicU64::new(0), v26_max_power_mw: AtomicU32::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0), m5_hist_seq: AtomicU32::new(0),
                 m5_hist_gen: AtomicU32::new(0), m5_hist_period: AtomicU64::new(0),
                 m5_hist_count: AtomicU64::new(0),
@@ -7800,6 +7816,19 @@ impl Firmware {
         store_ptr(&self.sksm_pb_cpu, owned.data.pb_desc.cpu);
         store_ptr(&self.sksm_bundle_cpu, owned.data.bundle.cpu);
         store_ptr(&self.sksm_policy_cpu, owned.data.policy.cpu);
+        if let (Some(ref v26), Some(cal)) = (&owned._v26, cal) {
+            store_ptr(&self.v26_power_state_cpu, v26.power_state.cpu);
+            self.v26_max_power_mw.store(cal.max_power_mw, Ordering::Release);
+            // SAFETY: RegionC (`0x88 + 4`) and power_state (`0x12c + 4`) stay valid in `owned`
+            // until `stage_a_quiesce()` / `Drop::drop()` clears them.
+            unsafe {
+                shim::clpc_set_v26_budget(
+                    owned.data.policy.cpu.add(M5_REGION_C_POWER_BUDGET),
+                    v26.power_state.cpu.add(0x12c),
+                    cal.max_power_mw,
+                );
+            }
+        }
         if is_m5 && !self.spec.is_j813_forms() {
             // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
             store_ptr(
@@ -7813,6 +7842,8 @@ impl Firmware {
         {
             // SAFETY: bounds checked above against `priv_cluster.size`.
             (unsafe { owned.data.priv_cluster.cpu.add(0x00ea80).cast_const() }, 0x790usize)
+        } else if let Some(ref v26) = owned._v26 {
+            (v26.power_state.cpu.cast_const(), v26.power_state.size)
         } else {
             (core::ptr::null(), 0)
         };
@@ -11840,6 +11871,18 @@ impl Firmware {
                         self.spec.has_demand_effort(),
                         self.spec.has_split_effort_hold(),
                     );
+                    let ps = load_ptr::<u8>(&self.v26_power_state_cpu);
+                    let max_mw = self.v26_max_power_mw.load(Ordering::Acquire);
+                    if self.spec.is_sksm_v26b123() && !ps.is_null() && max_mw != 0 {
+                        // SAFETY: RegionC (`0x88 + 4`) and power_state (`0x12c + 4`) are live.
+                        unsafe {
+                            shim::clpc_set_v26_budget(
+                                pol.add(M5_REGION_C_POWER_BUDGET),
+                                ps.add(0x12c),
+                                max_mw,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -16277,6 +16320,7 @@ impl Firmware {
         if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut(), false, false);
         }
+        shim::clpc_set_v26_budget(core::ptr::null_mut(), core::ptr::null_mut(), 0);
     }
 
     fn stage_a_resume_workers(&self) {
@@ -17096,6 +17140,7 @@ impl Firmware {
         shim::work_destroy(tier3_work);
         shim::work_destroy(ww);
         self.debugfs_state.detach();
+        shim::clpc_set_v26_budget(core::ptr::null_mut(), core::ptr::null_mut(), 0);
         self.sksm_bundle_cpu.store(0, Ordering::Release);
     }
 }
