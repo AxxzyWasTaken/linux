@@ -865,7 +865,7 @@ impl GrownObj {
             Place::Blocks { .. } => {
                 ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
             }
-            Place::Whole { .. } => vm.charge_grown(bytes)?,
+            Place::Whole { .. } => vm.charge_grown_with_reclaim(ddev, bytes)?,
         };
         let bound_dev: &kernel::device::Device<kernel::device::Bound> = ddev.as_ref().as_ref();
         let mem = if access == GrownAccess::CpuUncached {

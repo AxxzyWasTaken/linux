@@ -586,11 +586,6 @@ void aurora_shim_zero_wc(void *ptr, size_t len)
 	memset_io((void __iomem __force *)ptr, 0, len);
 }
 
-u64 aurora_shim_available_bytes(void)
-{
-	return (u64)max_t(long, 0, si_mem_available()) << PAGE_SHIFT;
-}
-
 u64 aurora_shim_swap_free_bytes(void)
 {
 	return (u64)max_t(long, 0, get_nr_swap_pages()) << PAGE_SHIFT;

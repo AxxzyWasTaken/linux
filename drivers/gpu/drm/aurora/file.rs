@@ -478,26 +478,27 @@ fn reclaim_vms_split(
     (purged.saturating_add(evicted), evicted >= idle_target)
 }
 
-/// Frees up to `target` bytes of GPU memory and returns the bytes freed: first `DONTNEED` purges,
-/// then async idle scratch reclaim, then idle objects of idle VMs other than `exclude_uid`.
-fn reclaim_vms(
-    fw: &Firmware,
-    vms: &[(Arc<Vm>, Queues)],
-    exclude_uid: Option<u64>,
-    target: u64,
-    reaper: Option<&TsReaper>,
-    release: impl FnOnce(TsDropList),
+/// Deduplicate BO pointers across a `VM_BIND` batch and sum net newly populated shmem bytes
+/// (`net_unpopulated_bytes()`), avoiding double-counting aliases or already-resident BOs.
+fn vm_bind_unpopulated_bytes(
+    ops: &[(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)],
 ) -> u64 {
-    reclaim_vms_split(
-        fw,
-        vms,
-        exclude_uid,
-        target,
-        |purged, _scratch_kicked| target.saturating_sub(purged),
-        reaper,
-        release,
-    )
-    .0
+    let mut total = 0u64;
+    for (i, (_, bo_opt)) in ops.iter().enumerate() {
+        let Some(bo) = bo_opt.as_ref() else { continue };
+        let missing = bo.net_unpopulated_bytes();
+        if missing == 0 {
+            continue;
+        }
+        let ptr = core::ptr::from_ref(&**bo);
+        let seen = ops[..i].iter().any(|(_, prev)| {
+            prev.as_ref().is_some_and(|p| core::ptr::eq(&**p, ptr))
+        });
+        if !seen {
+            total = total.saturating_add(missing);
+        }
+    }
+    total
 }
 
 /// Frees the render pool of the first of `vms` that has submitted nothing for `idle`, or tells
@@ -714,51 +715,69 @@ impl IdleVms {
         snapshot
     }
 
-    fn reclaim(&self, reg: &AuroraRegData<'_>, requester: Option<&Arc<Vm>>, incoming: u64) {
-        if reg.ledger.pressed() {
-            let _ = reg.fw.request_pressure_shrink();
-        }
-        let target = reg.ledger.scan_target(incoming);
-        if target == 0 {
-            return;
-        }
-        let snapshot = self.snapshot_candidates();
-        if reclaim_vms(
-            &reg.fw,
-            &snapshot,
-            requester.map(|v| v.uid()),
-            target,
-            None,
-            drop,
-        ) < target
-        {
-            let _ = reg.fw.request_pressure_shrink();
-        }
-    }
-
-    /// Unthrottled fallback reclaim run once before rejecting a VM-private allocation for
-    /// insufficient headroom. First purges `DONTNEED` buffers up to `adm.shortfall` (freeing
-    /// RAM 1:1), kicks idle SKSM scratch pools, then evicts idle VMs up to
-    /// `adm.idle_target_after_purge(purged)`.
-    fn reclaim_shortfall(
+    /// Unthrottled fallback reclaim run once on real headroom shortfall. Purges `DONTNEED`
+    /// buffers up to `adm.shortfall` (freeing RAM 1:1), kicks idle SKSM scratch pools, and
+    /// (when swap is usable) evicts oldest idle VMs up to `adm.idle_target_after_purge(purged)`.
+    pub(crate) fn reclaim_shortfall(
         &self,
         reg: &AuroraRegData<'_>,
-        requester: Option<&Arc<Vm>>,
+        exclude_uid: Option<u64>,
         adm: gem::PrivateAdmission,
     ) {
         if reg.ledger.pressed() {
             let _ = reg.fw.request_pressure_shrink();
         }
-        if adm.shortfall == 0 || reg.ledger.held_bytes() == 0 {
+        if adm.shortfall == 0 || !reg.ledger.has_reclaimable_activity() {
             return;
         }
         let snapshot = self.snapshot_candidates();
         let (_freed, met) = reclaim_vms_split(
             &reg.fw,
             &snapshot,
-            requester.map(|v| v.uid()),
+            exclude_uid,
             adm.shortfall,
             |purged, _scratch_kicked| adm.idle_target_after_purge(purged),
+            None,
+            drop,
+        );
+        if !met {
+            let _ = reg.fw.request_pressure_shrink();
+        }
+    }
+
+    /// Reclaim idle memory for kernel scratch / tiler-heap growth when either the 7/8 RAM
+    /// aggregate budget (`growth_capacity_shortfall`) or physical headroom (`adm.shortfall`)
+    /// is short.
+    pub(crate) fn reclaim_for_growth(
+        &self,
+        reg: &AuroraRegData<'_>,
+        exclude_uid: Option<u64>,
+        bytes: u64,
+        adm: gem::PrivateAdmission,
+    ) {
+        if reg.ledger.pressed() {
+            let _ = reg.fw.request_pressure_shrink();
+        }
+        let cap_shortfall = reg.ledger.growth_capacity_shortfall(bytes);
+        let purge_target = adm.shortfall.max(cap_shortfall);
+        if purge_target == 0 || !reg.ledger.has_reclaimable_activity() {
+            return;
+        }
+        let has_swap = crate::shim::swap_free_bytes() > 0;
+        let snapshot = self.snapshot_candidates();
+        let (_freed, met) = reclaim_vms_split(
+            &reg.fw,
+            &snapshot,
+            exclude_uid,
+            purge_target,
+            |purged, _scratch_kicked| {
+                if !has_swap {
+                    0
+                } else {
+                    let cap_rem = cap_shortfall.saturating_sub(purged);
+                    adm.idle_target_after_purge(purged).max(cap_rem)
+                }
+            },
             None,
             drop,
         );
@@ -1193,17 +1212,17 @@ impl AuroraFile {
             let mut ops: [(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>); STACK_OPS] =
                 core::array::from_fn(|i| (raw[i], None));
             let ops = ops.get_mut(..n).ok_or(EINVAL)?;
-            let mut unresident = 0u64;
             for (op, bo) in ops.iter_mut() {
                 *bo = Self::bind_op_bo(file, &vm, op)?;
-                if let Some(ref b) = bo {
-                    if b.resident_bytes() == 0 {
-                        unresident = unresident.saturating_add(b.size() as u64);
-                    }
-                }
             }
+            let unresident = vm_bind_unpopulated_bytes(ops);
             if unresident != 0 && reg.ledger.capacity != 0 {
-                reg.idle.reclaim(reg, Some(&vm), unresident);
+                gem::admit_private_with_reclaim(
+                    &reg.ledger,
+                    unresident,
+                    crate::shim::mem_headroom,
+                    |adm| reg.idle.reclaim_shortfall(reg, Some(vm.uid()), adm),
+                )?;
             }
             if trace {
                 crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -1224,18 +1243,18 @@ impl AuroraFile {
 
         let mut ops: KVec<(uapi::drm_aurora_vm_bind_op, Option<ARef<AuroraBo>>)> =
             KVec::with_capacity(n, GFP_KERNEL)?;
-        let mut unresident = 0u64;
         for op in raw_ops {
             let bo_opt = Self::bind_op_bo(file, &vm, &op)?;
-            if let Some(ref b) = bo_opt {
-                if b.resident_bytes() == 0 {
-                    unresident = unresident.saturating_add(b.size() as u64);
-                }
-            }
             ops.push((op, bo_opt), GFP_KERNEL)?;
         }
+        let unresident = vm_bind_unpopulated_bytes(&ops);
         if unresident != 0 && reg.ledger.capacity != 0 {
-            reg.idle.reclaim(reg, Some(&vm), unresident);
+            gem::admit_private_with_reclaim(
+                &reg.ledger,
+                unresident,
+                crate::shim::mem_headroom,
+                |adm| reg.idle.reclaim_shortfall(reg, Some(vm.uid()), adm),
+            )?;
         }
         if trace {
             crate::shim::trace_vm_bind(1, args.num_ops, 0, 0, 0);
@@ -1312,22 +1331,23 @@ impl AuroraFile {
             &reg.ledger,
             &file.inner().mem,
             |aligned_size| {
-                // The new shmem object is committed but has no pages yet. Give other VMs
-                // a chance to shed backing before sampling physical + swap headroom, and
-                // run one unthrottled shortfall reclaim before refusing with ENOMEM.
+                // Check physical + swap-backed headroom; reclaim only on real shortfall.
                 gem::admit_private_with_reclaim(
                     &reg.ledger,
                     aligned_size,
                     crate::shim::mem_headroom,
-                    || reg.idle.reclaim(reg, vm_opt.as_ref(), aligned_size),
-                    |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref(), adm),
+                    |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref().map(|v| v.uid()), adm),
                 )
             },
         )?;
         let aligned_size = bo.size() as u64;
-        if private_uid.is_none() && bind_on_create {
-            // Fixed charges already contribute to device_used().
-            reg.idle.reclaim(reg, vm_opt.as_ref(), 0);
+        if private_uid.is_none() && bind_on_create && reg.ledger.capacity != 0 {
+            gem::admit_private_with_reclaim(
+                &reg.ledger,
+                aligned_size,
+                crate::shim::mem_headroom,
+                |adm| reg.idle.reclaim_shortfall(reg, vm_opt.as_ref().map(|v| v.uid()), adm),
+            )?;
         }
 
         if bind_on_create {
@@ -1405,15 +1425,27 @@ impl AuroraFile {
             None
         };
 
-        /* Charge the memory reservation before triggering idle-VM reclaim so oversized
-         * or over-limit requests cannot evict other clients before failing with ENOMEM.
-         * Passing incoming=0 matches gem_create(): ledger.user already includes args.size. */
+        /* Charge the memory reservation before checking headroom so oversized or over-limit
+         * requests cannot evict other clients before failing with ENOMEM. Reclaim runs only
+         * when physical headroom is actually short. */
         let (size_usize, reservation) = gem::admit_userptr_and_reclaim(
             args.userptr,
             args.size,
             &reg.ledger,
             &file.inner().mem,
-            || reg.idle.reclaim(reg, vm_opt.as_ref(), 0),
+            || {
+                if reg.ledger.pressed() {
+                    let _ = reg.fw.request_pressure_shrink();
+                }
+                let adm = reg.ledger.headroom_admission(
+                    args.size,
+                    reg.ledger.reserve(),
+                    crate::shim::mem_headroom,
+                );
+                if adm.shortfall > 0 {
+                    reg.idle.reclaim_shortfall(reg, vm_opt.as_ref().map(|v| v.uid()), adm);
+                }
+            },
         )?;
         let bo = gem::create_userptr_bo(
             dev,

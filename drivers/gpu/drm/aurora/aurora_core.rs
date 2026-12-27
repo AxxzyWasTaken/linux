@@ -5233,8 +5233,14 @@ mod tests {
     #[test] fn test_private_memory_headroom() {
         let gib = 1u64 << 30;
         let ledger = gem::Ledger::new(67 * gib, 50 * gib).with_private_heap(100 * gib);
-        checks!(ledger.fits(gib, || 0), !ledger.fits(51 * gib, || 52 * gib),
-            ledger.fits(51 * gib, || 55 * gib));
+        let h = |avail| gem::MemHeadroom { avail, swap_free: 0, evictable_anon: 0 };
+        // Physical headroom is enforced even below 50% of RAM (no 50%-RAM bypass).
+        checks!(
+            !ledger.fits(gib, || h(0)),
+            ledger.fits(gib, || h(5 * gib)),
+            !ledger.fits(51 * gib, || h(52 * gib)),
+            ledger.fits(51 * gib, || h(55 * gib)),
+        );
     }
 
     #[test] fn test_private_memory_budget() {
@@ -5404,16 +5410,15 @@ mod tests {
             field("unreclaimable_limit ") => Some(gem::pct_of(ram, 67)),
         );
 
-        // Private commitments may exceed the fixed pin limit. Only resident
-        // pages contribute to the shrinker and IdleVms::reclaim scan target.
+        // Private commitments may exceed the fixed pin limit without triggering any
+        // 50%-RAM speculative scan; only real headroom shortfalls or OS shrinker demand reclaim.
         let file = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let page = chip::PAGE_SIZE as u64;
         let private = ok!(gem::MemReservation::private(&ledger, client, &file, 1));
         eqs!(gem::MemReservation::private(&ledger, page, &file, 1).err() => Some(ENOMEM),
-            ledger.scan_target(client) => 0);
+            ledger.held_bytes() => 0);
         private.update_held(ram / 2);
-        eqs!(ledger.held_bytes() => ram / 2, ledger.scan_target(0) => 0,
-            ledger.scan_target(page) => page);
+        eqs!(ledger.held_bytes() => ram / 2);
         private.set_madv_locked(1);
         eqs!(file.purgeable() => ram / 2);
         private.update_held(0);
@@ -5428,15 +5433,23 @@ mod tests {
             gem::Ledger::new(67 * mib, 50 * mib).with_private_heap(100 * mib), GFP_KERNEL));
         let (a, b) = (ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)),
             ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL)));
-        let grow = |file, bytes, free| gem::MemReservation::grown(&ledger, bytes, file, || free);
+        let grow = |file, bytes, free| {
+            gem::MemReservation::grown(&ledger, bytes, file, || gem::MemHeadroom {
+                avail: free,
+                swap_free: 0,
+                evictable_anon: 0,
+            })
+        };
         let own = ok!(gem::MemReservation::user(&ledger, 20 * mib, &a));
-        let first = ok!(grow(&a, 30 * mib, 0));
+        // Even below 50% RAM, physical headroom is enforced: avail=0 refuses 30 MiB.
+        eqs!(grow(&a, 30 * mib, 0).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        let first = ok!(grow(&a, 30 * mib, 40 * mib));
         eqs!((a.grown(), a.unreclaimable()) => (30 * mib, 20 * mib),
             ledger.totals() => (20 * mib, 30 * mib));
         /* Past half of RAM in all, a large one must leave the reserve of 3 MiB. */
-        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 1);
+        eqs!(grow(&a, 10 * mib, 11 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
         let second = ok!(grow(&a, 20 * mib, 100 * mib));
-        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 2);
+        eqs!(grow(&a, 1, 100 * mib).err() => Some(ENOMEM), ledger.refused_count() => 3);
         /* The reserve is for a small client, as far as memory is there at all. */
         eqs!(grow(&b, 2 * mib, 2 * mib - 1).err() => Some(ENOMEM),
             grow(&b, 4 * mib, 6 * mib).err() => Some(ENOMEM));
@@ -23665,7 +23678,11 @@ mod tests {
         let va_res: Result<u64> = arena.try_alloc_top(mib, pg).and_then(|v| v.ok_or(ENOSPC));
         let full_res: Result<gem::MemReservation> = va_res.and_then(|va| {
             charged_or_allocated = true;
-            let res = gem::MemReservation::grown(&ledger, mib, &file, || 64 * mib);
+            let res = gem::MemReservation::grown(&ledger, mib, &file, || gem::MemHeadroom {
+                avail: 64 * mib,
+                swap_free: 0,
+                evictable_anon: 0,
+            });
             if res.is_err() {
                 arena.free(va);
             }
@@ -23682,7 +23699,11 @@ mod tests {
         arena.free(held);
         let va = ok!(ok!(arena.try_alloc_top(mib, pg)));
         eqs!(arena.count() => 1, arena.used_bytes() => mib);
-        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || 64 * mib);
+        let over_charge = gem::MemReservation::grown(&ledger, 32 * mib, &file, || gem::MemHeadroom {
+            avail: 64 * mib,
+            swap_free: 0,
+            evictable_anon: 0,
+        });
         if over_charge.is_err() {
             arena.free(va);
         }
