@@ -54,6 +54,7 @@ void aurora_shim_clpc_set_effort_table(struct aurora_clpc_ctx *ctx,
 				       const u32 *efforts, u32 count);
 void aurora_shim_clpc_set_force_full(struct aurora_clpc_ctx *ctx,
 				     bool force_full, bool boost_busy);
+u32 aurora_shim_clpc_feed_force_full_mode(void);
 void aurora_shim_clpc_set_busy_exec(struct aurora_clpc_ctx *ctx,
 				    u32 permille, u32 exec_permille,
 				    u32 max_run_us);
