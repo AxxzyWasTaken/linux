@@ -1638,6 +1638,7 @@ struct iomfb_v27_idle_tx {
 	u64 gen;
 	u64 release_seq;
 	bool had_dma_pin;
+	bool had_slot0_dirty;
 	bool negotiate_only;
 	bool blm_settle;
 	bool requeue;
@@ -1805,7 +1806,7 @@ static bool iomfb_v27_blm_armed_locked(struct apple_dcp *dcp)
 
 	return dcp_v27_blm_settle_supported(dcp) &&
 	       dcp->v27_blm_rem && dcp->v27_blm_valid && dcp->v27_blm_fb &&
-	       !READ_ONCE(dcp->v27_blm_edr);
+	       !READ_ONCE(dcp->v27_blm_edr) && !READ_ONCE(dcp->edr_ramping);
 }
 
 static void iomfb_v27_schedule_work_locked(struct apple_dcp *dcp,
@@ -2184,7 +2185,7 @@ void iomfb_v27_blm_kick(struct apple_dcp *dcp, bool rearm)
 	 * pace the next in-progress step by one frame period.
 	 */
 	if (rearm && dcp->v27_blm_valid && dcp->v27_blm_fb &&
-	    !READ_ONCE(dcp->v27_blm_edr)) {
+	    !READ_ONCE(dcp->v27_blm_edr) && !READ_ONCE(dcp->edr_ramping)) {
 		dcp->v27_blm_rem = DCP_V27_PCC_STABILITY_THRESHOLD;
 		dcp->v27_blm_skipped_area = 0;
 		dcp->v27_blm_needs_full_settle = false;
@@ -2232,22 +2233,39 @@ static void iomfb_v27_blm_clear_pending_skip(struct apple_dcp *dcp)
 void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 			      const struct drm_display_mode *mode,
 			      const struct drm_display_mode *phys_mode,
-			      bool primary_only,
+			      bool primary_or_cursor_only,
 			      bool color_mgmt_changed,
 			      bool primary_subzone_damage,
 			      u32 primary_damage_px,
 			      struct drm_framebuffer *primary_fb,
 			      const struct dcp_swap_submit_req_h17p *req)
 {
-	bool single_surface = primary_only;
+	bool eligible = primary_or_cursor_only;
 	unsigned int l;
 
-	for (l = 1; single_surface && l < SWAP_SURFACES; l++)
+	if (req->clear) {
+		iomfb_v27_idle_cache_invalidate(dcp);
+		return;
+	}
+
+	for (l = 1; eligible && l < SWAP_SURFACES; l++) {
+		if (dcp->cursor_has_surf && l == dcp->cursor_surf)
+			continue;
 		if (!req->surf_null[l])
-			single_surface = false;
+			eligible = false;
+	}
+
+	/*
+	 * A slot-0 frame presented with EDR off clears the EDR latch even on
+	 * panels without mini-LED BLM settle so idle caching is not stuck off.
+	 */
+	if ((req->swap.swap_enabled & BIT(0)) && !req->surf_null[0] &&
+	    !dcp->output_edr && dcp->edr_hm <= DCP_EDR_UNITY &&
+	    !READ_ONCE(dcp->edr_ramping))
+		WRITE_ONCE(dcp->v27_blm_edr, false);
 
 	if (dcp_v27_idle_cache_supported(dcp)) {
-		if (!single_surface) {
+		if (!eligible) {
 			iomfb_v27_idle_cache_on_present(dcp, &req->surf[0].base,
 							&req->swap.src_rect[0],
 							&req->swap.dst_rect[0],
@@ -2267,7 +2285,7 @@ void iomfb_v27_flush_idle_blm(struct apple_dcp *dcp,
 		}
 	}
 	if (dcp_v27_blm_settle_supported(dcp)) {
-		if (!single_surface) {
+		if (!eligible) {
 			iomfb_v27_blm_on_present(dcp, NULL, 0,
 						 &req->surf[0].base,
 						 &req->swap.src_rect[0],
@@ -2371,6 +2389,8 @@ static void iomfb_v27_idle_unwind_pin_locked(struct apple_dcp *dcp,
 
 	dcp->v27_idle_swap_pending = false;
 	dcp->v27_idle_swap_id = 0;
+	if (!tx->had_slot0_dirty)
+		dcp->v27_idle_slot0_dirty = false;
 	if (!tx->had_dma_pin &&
 	    dcp->v27_idle_release_seq == tx->release_seq &&
 	    !dcp->v27_idle_registered &&
@@ -2461,6 +2481,7 @@ void iomfb_v27_idle_cache_reset(struct apple_dcp *dcp)
 	dcp->v27_idle_registered = false;
 	dcp->v27_idle_submitting = false;
 	dcp->v27_idle_dma_pinned = false;
+	dcp->v27_idle_slot0_dirty = false;
 	dcp->v27_idle_in_flight = false;
 	dcp->v27_idle_method_set = false;
 	dcp->v27_idle_closed = false;
@@ -2712,8 +2733,10 @@ static void iomfb_v27_idle_swap_started(struct apple_dcp *dcp, void *data, void 
 	}
 	tx->release_seq = dcp->v27_idle_release_seq;
 	tx->had_dma_pin = dcp->v27_idle_dma_pinned;
+	tx->had_slot0_dirty = dcp->v27_idle_slot0_dirty;
 	dcp->v27_idle_submitting = true;
 	dcp->v27_idle_dma_pinned = true;
+	dcp->v27_idle_slot0_dirty = true;
 	dcp->v27_idle_swap_pending = true;
 	dcp->v27_idle_swap_id = resp->swap_id;
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
@@ -2787,6 +2810,8 @@ static void iomfb_v27_idle_method_done(struct apple_dcp *dcp, void *out, void *c
 	tx->requeue = true;
 }
 
+static bool iomfb_slot_uncertain_h17p(struct apple_dcp *dcp, unsigned int slot);
+
 static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 				    struct iomfb_transaction *transaction)
 {
@@ -2807,7 +2832,10 @@ static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 			dcp->v27_idle_state == DCP_V27_IDLE_STATE_OFF &&
 			!dcp->v27_idle_fences && !dcp->v27_idle_swap_pending;
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
-		if (!valid || READ_ONCE(dcp->pipe_off))
+		if (!valid || READ_ONCE(dcp->pipe_off) ||
+		    READ_ONCE(dcp->v27_blm_edr) ||
+		    READ_ONCE(dcp->edr_ramping) ||
+		    iomfb_slot_uncertain_h17p(dcp, 0))
 			return;
 		iomfb_v27_blm_send_swap_start(dcp, tx);
 		return;
@@ -2823,7 +2851,12 @@ static void iomfb_v27_idle_tx_start(struct apple_dcp *dcp,
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 
 	if (!valid || READ_ONCE(dcp->pipe_off) ||
-	    READ_ONCE(dcp->v27_idle_unavailable))
+	    dcp_v27_idle_edr_active(dcp) ||
+	    READ_ONCE(dcp->v27_idle_unavailable) ||
+	    iomfb_slot_uncertain_h17p(dcp, 0) ||
+	    (dcp->cursor_has_surf &&
+	     (READ_ONCE(dcp->cursor_resync) ||
+	      iomfb_slot_uncertain_h17p(dcp, dcp->cursor_surf))))
 		return;
 
 	/*
@@ -2991,7 +3024,9 @@ void iomfb_v27_idle_cache_work(struct work_struct *work)
 		if (!dcp_v27_idle_cache_supported(dcp) ||
 		    !dcp->v27_methods[dcpep_pipe_set_352].tag[0] ||
 		    !dcp->v27_idle_template_valid ||
-		    READ_ONCE(dcp->v27_idle_unavailable)) {
+		    dcp_v27_idle_edr_active(dcp) ||
+		    READ_ONCE(dcp->v27_idle_unavailable) ||
+		    (dcp->cursor_has_surf && READ_ONCE(dcp->cursor_resync))) {
 			spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 			return;
 		}
@@ -8482,6 +8517,7 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	struct drm_framebuffer *fb;
 	struct drm_plane *plane;
 	bool detached = false;
+	bool has_primary = false, has_non_cursor_overlay = false;
 	unsigned int slot;
 	int index;
 
@@ -8531,10 +8567,17 @@ int iomfb_atomic_input_get(struct iomfb_atomic_input *in, struct drm_crtc *crtc,
 	primary = crtc->primary ? drm_atomic_get_new_plane_state(commit, crtc->primary) : NULL;
 	old_primary = crtc->primary ? drm_atomic_get_old_plane_state(commit, crtc->primary) : NULL;
 	in->primary_shown = primary && primary->crtc == crtc && primary->visible && primary->fb;
-	in->primary_only = crtc->primary &&
-			   !(crtc_state->plane_mask & ~drm_plane_mask(crtc->primary));
+	if (crtc->primary && crtc->dev) {
+		drm_for_each_plane_mask(plane, crtc->dev, crtc_state->plane_mask) {
+			if (plane == crtc->primary)
+				has_primary = true;
+			else if (plane->type != DRM_PLANE_TYPE_CURSOR)
+				has_non_cursor_overlay = true;
+		}
+	}
+	in->primary_or_cursor_only = has_primary && !has_non_cursor_overlay;
 	in->primary_subzone_damage =
-		in->primary_shown && in->primary_only &&
+		in->primary_shown && in->primary_or_cursor_only &&
 		iomfb_v27_damage_is_subzone(crtc_state, old_primary, primary,
 					    &in->primary_damage_px);
 
@@ -9097,6 +9140,49 @@ void iomfb_prepare_cursor_h17p(struct apple_dcp *dcp)
 }
 
 /*
+ * After an idle-cache registration swap (intent 8) is sent on slot 0, a
+ * subsequent present that omits slot 0 (such as a cursor-only move, an
+ * off-screen cursor hide, or an indicator/overlay update) re-attaches the
+ * retained primary surface into slot 0 so firmware exits idle cache with a
+ * clean standing primary surface. Skip re-attaching if slot 0 is uncertain
+ * after a lost primary flip, if this commit clears slot 0, or while wake
+ * holds the pre-sleep scanout back.
+ */
+void iomfb_prepare_idle_exit_v27(struct apple_dcp *dcp)
+{
+	struct dcp_swap_submit_req_h17p *request = &dcp->swap.h17p;
+	struct iomfb_scanout_h17p *retained = dcp->iomfb.scanout;
+	struct iomfb_scanout_h17p *next = dcp->iomfb.next_scanout;
+	unsigned long flags;
+	bool dirty;
+
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+		return;
+	lockdep_assert_held(&dcp->iomfb.lock);
+	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+	dirty = dcp->v27_idle_slot0_dirty;
+	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	if (!dirty || (request->swap.swap_enabled & BIT(0)) ||
+	    request->clear || READ_ONCE(dcp->s2r_scanout_hold) ||
+	    !retained || !retained->fb[0] ||
+	    (next && !next->fb[0]) || iomfb_slot_uncertain_h17p(dcp, 0))
+		return;
+
+	iomfb_copy_surface_h17p(request, &retained->request, 0);
+	request->swap.swap_enabled |= BIT(0);
+	request->swap.swap_completed |= BIT(0);
+	if (!request->swap.timestamp[0] &&
+	    (dcp->use_timestamps || dcp->vrr_enabled)) {
+		u64 ts = iomfb_v27_swap_time();
+		u64 prev = iomfb_v27_swap_prev_time(ts, dcp->swap_submit_timestamp);
+
+		request->swap.timestamp[0] = ts;
+		request->swap.timestamp[1] = prev;
+		request->swap.timestamp[6] = ts;
+	}
+}
+
+/*
  * Whether a present with no surface of its own still leaves one on screen:
  * a slot it does not set (@swap_enabled) that its scanout, the retained one
  * with this present's slots (dcp->iomfb.next_scanout), holds, and that the
@@ -9548,6 +9634,13 @@ bool iomfb_present_complete_h17p(struct apple_dcp *dcp, u32 swap_id, bool shown)
 	if (dcp_is_ext26(dcp))
 		shown = true;
 	slots = shown ? iomfb_present_slots_h17p(dcp, swap_id) : 0;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && (slots & BIT(0))) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&dcp->v27_idle_lock, flags);
+		dcp->v27_idle_slot0_dirty = false;
+		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
+	}
 	/* Displayed on both engines of a pair (dcp_peer_frame_complete_v27()) */
 	peer = dcp->iomfb.sent_swap_id == swap_id ? dcp->iomfb.sent_peer : 0;
 	if (transaction) {
