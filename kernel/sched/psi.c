@@ -801,7 +801,13 @@ static void psi_rtpoll_work(struct psi_group *group)
 			memcpy(group->rtpoll_total, group->total[PSI_POLL],
 				   sizeof(group->rtpoll_total));
 		}
-		group->rtpoll_next_update = now + group->rtpoll_min_period;
+		if (group->rtpoll_min_period >= 100 * NSEC_PER_MSEC)
+			group->rtpoll_next_update =
+				div64_u64(now + group->rtpoll_min_period,
+					  group->rtpoll_min_period) *
+				group->rtpoll_min_period;
+		else
+			group->rtpoll_next_update = now + group->rtpoll_min_period;
 	}
 
 	psi_schedule_rtpoll_work(group,
