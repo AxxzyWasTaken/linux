@@ -2841,7 +2841,7 @@ mod tests {
         let (m5, g17p) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8140)));
         let page = chip::PAGE_SIZE as u64;
         for (spec, is_m5, ckib, rkib) in [
-            (g17p, false, 23_616, 56_992), (m5, true, 40_976, 23_392),
+            (g17p, false, 23_616, 57_632), (m5, true, 40_976, 23_392),
         ] {
             let mut all: KVec<(u64, u64)> = KVec::new();
             let mut check = |cl: &[(u64, u64)], lo: &[(u64, u64)]| {
@@ -7067,7 +7067,9 @@ mod tests {
             ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
-            rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
+            rd(true, max.render_pairs()) => 32,
+            rd(false, 1) => queue::sksm_render_slots(false),
+            queue::sksm_render_slots(false) => 36, rd(false, 2) => 32);
         checks!(ring::RenderLimits::of(pro).attachments, ring::RenderLimits::of(max).attachments,
             !ring::RenderLimits::of(pro).render_prior, ring::RenderLimits::of(max).render_prior);
         /* Every other command set takes exact counts, M5's and later only on two pairs. */
@@ -12499,6 +12501,8 @@ mod tests {
             (0, 0, 1, 0, 32, true), (5, 0, 1, 0, 32, true), (5, 15, 1, 0, 32, false),
             (8, 16, 16, 0, 32, false), (8, 16, 17, 0, 32, true),
             (9, 16, 17, 0, 32, false), (9, 31, 17, 0, 32, true),
+            (8, 18, 18, 0, 36, false), (8, 18, 19, 0, 36, true),
+            (9, 18, 19, 0, 36, false), (9, 35, 19, 0, 36, true),
         ] { assert_eq!(cmd::ta_notify_for_depth(a, b, c, d, e), w); }
         let mut tpl = ok!(template::TemplateSlot::new_for(false));
         let (ts, fsz) = (template::G17P_TA_BYTES, template::FRAGMENT_BYTES);

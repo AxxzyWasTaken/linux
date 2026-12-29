@@ -24,7 +24,7 @@ use crate::chip::{ChipSpec, DEFAULT_RING_BYTES, MAX_RING_BYTES, MIN_RING_BYTES, 
 use crate::cmd::{
     self, ClassicGeometry, ClassicPassRefs, ClassicRenderRefs, ComputeEncodeParams, SksmComputeArgs,
     SksmPolicy, SksmRenderArgs, SKSM_G17P_COMPUTE_BLOCKS, SKSM_G17P_RENDER_BLOCKS,
-    SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
+    SKSM_G17P_PB_SCRATCH_SLOTS, SKSM_ITEM_RING_ENTRIES, SKSM_PB_FIRST_SCENE, SKSM_PB_SCENES,
 };
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{
@@ -1953,7 +1953,7 @@ enum Install {
 }
 
 pub(crate) const fn sksm_render_slots(is_m5: bool) -> usize {
-    if is_m5 { 64 } else { 32 }
+    if is_m5 { 64 } else { 36 }
 }
 pub(crate) const SKSM_RENDER_SLOTS_MAX: usize = sksm_render_slots(true);
 const SKSM_RENDER_REC_SLOTS: usize = 64;
@@ -1962,8 +1962,10 @@ const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 const SKSM_REC_TS_OFF: usize = 0x1000;
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= SKSM_RENDER_REC_SLOTS);
 const _: () = assert!(
-    sksm_render_slots(false) <= 0x24
+    sksm_render_slots(false) <= SKSM_RENDER_SLOTS_MAX
+        && sksm_render_slots(false) <= SKSM_G17P_PB_SCRATCH_SLOTS
         && SKSM_PB_FIRST_SCENE + sksm_render_slots(false) <= SKSM_PB_SCENES
+        && SKSM_RENDER_SLOTS_MAX <= template::RING_SLOTS_MAX
 );
 const _: () = assert!(SKSM_COMP_WINDOW <= SKSM_COMP_REC_SLOTS);
 const _: () = assert!(SKSM_RENDER_SLOTS_MAX <= crate::fence::STAMP_RING_SIZE);
@@ -2961,10 +2963,19 @@ fn apply_tvb_shrink<E>(
 }
 
 const _: () = {
-    let tpc_gtp_end = 0x0080_0000 + (sksm_render_slots(false) as u64) * DEFAULT_RECORD_STRIDE
+    let g17p_slots = sksm_render_slots(false) as u64;
+    let desc_end = 0x0008_0000 + g17p_slots * (SKSM_RENDER_DESC_STRIDE as u64);
+    let state_end = 0x0008_0000 + g17p_slots * (SKSM_STATE_SLOT_STRIDE as u64);
+    let tpc_plain_end = 0x0080_0000 + g17p_slots * DEFAULT_RECORD_STRIDE
+        + TpcGeometry::default_for(false).bytes(false);
+    let tpc_gtp_end = 0x0080_0000 + g17p_slots * DEFAULT_RECORD_STRIDE
         + TpcGeometry::default_for(true).bytes(true);
     let tvb_start = 0x0180_0000u64;
     let tvb_end = tvb_start + (cmd::G17P_TVB_BLOCKS as u64 - 1) * 0x28000 + 0x20000;
+    assert!(desc_end <= crate::target::G17P_WIDE_RENDER_CTRL_STRIDE);
+    assert!(desc_end <= 0x0020_0000);
+    assert!(state_end <= 0x0080_0000);
+    assert!(tpc_plain_end <= 0x0100_0000);
     assert!(tpc_gtp_end <= tvb_start);
     assert!(tvb_end <= sksm_render_compact_slice(false, false));
 };
@@ -12157,7 +12168,7 @@ impl Queue {
             let scene_end_va = pb_va + (scene_table_off as u64) + (SKSM_PB_SCENES as u64) * 0x80;
             let (scratch_slots, scratch_stride, metric_stride) = if is_m5 {
                 (SKSM_PB_SCENES, 64usize, 64usize)
-            } else { (0x24usize, 0x20usize, 4usize) };
+            } else { (SKSM_G17P_PB_SCRATCH_SLOTS, 0x20usize, 4usize) };
             let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
                 is_m5, scene_idx, sr.pb_scratch_gva, sr.metrics_client_gva, scratch_slots,
                 scratch_stride, metric_stride,
@@ -12173,8 +12184,8 @@ impl Queue {
             let tpc_va = sr.tpc_in_use();
             // Clustered tiling expects zeroed clustering metadata: give this render its slot's copy,
             // zeroed as its record is, never one an earlier or still-running render of the target
-            // wrote. The render window (`render_depth`, the 32 slots) has retired the slot's
-            // previous render before this one is submitted.
+            // wrote. The render window (`render_depth`) has retired the slot's previous render
+            // before this one is submitted.
             if let Some((_, cpu)) = render_meta {
                 let max_pb_pages = (sr.pb_layout.slots * sr.pb_layout.block_pages()) as u64;
                 for (off, len) in crate::target::meta_clear_ranges(num_clusters, max_pb_pages) {
@@ -19655,15 +19666,15 @@ mod sksm_base_mem_tests {
 
     #[test]
     fn test_sksm_trimmed_base_footprint_hal200_and_hal300() {
-        // HAL200 (J700 MacBook Neo): 32 base TVB blocks (4 MiB), 64 KiB target records (2 MiB),
-        // 512 KiB default TPC.
+        // HAL200 (J700 MacBook Neo): 32 base TVB blocks (4 MiB), 36 x 64 KiB target records
+        // (2.25 MiB), 36 x 96 KiB state slots (3.375 MiB), 512 KiB default TPC.
         let g17p_pb = cmd::PbLayout::new(false, 8 << 30);
         let g17p_r = SksmRenderLayout::new(g17p_pb, 0);
         assert_eq!(g17p_r.tvb_geometry(), (32, 0x20000, 0x28000));
         assert_eq!(g17p_r.tvb_bytes(), 4 << 20);
         assert_eq!(g17p_r.target_bytes(), 512 << 10);
-        assert_eq!(g17p_r.range(RendObj::TargetRec).1, 32 * 0x1_0000);
-        assert_eq!(g17p_r.pinned_bytes(), 56_992 * 1024);
+        assert_eq!(g17p_r.range(RendObj::TargetRec).1, 36 * 0x1_0000);
+        assert_eq!(g17p_r.pinned_bytes(), 57_632 * 1024);
 
         // HAL300 (M5 / M5 Pro / M5 Max / J700 27.2): 16 base TVB blocks (8 MiB), 64 KiB target
         // records (4 MiB), 4.75 MiB default TPC+GTP (512 KiB TPC + 64 * 64 KiB segs + 256 KiB),
@@ -19702,6 +19713,121 @@ mod sksm_base_mem_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_g17p_render_slots_match_pb_scratch_and_retained() {
+        let slots = sksm_render_slots(false);
+        assert_eq!(slots, SKSM_G17P_PB_SCRATCH_SLOTS);
+        assert_eq!(render_depth(false, 1), slots);
+        assert_eq!(render_depth(false, 2), 32);
+        assert_eq!(RETAINED[RETAINED_RENDER], slots);
+        assert_eq!(
+            crate::target::Growth {
+                stride: Some(DEFAULT_RECORD_STRIDE),
+                geometry: None,
+            }
+            .bytes_with(false, true),
+            (slots as u64) * DEFAULT_RECORD_STRIDE
+        );
+
+        let pb_layout = cmd::PbLayout::new_for(false, 24 << 30, true).with_wide_render_pool(true);
+        let lay = SksmRenderLayout::new_for_compact_hal(pb_layout, false, true, false, 0);
+        let (scratch_gva, _) = lay.range(RendObj::PbScratch);
+        let (metrics_gva, _) = lay.range(RendObj::Metrics);
+        let (desc_gva, desc_bytes) = lay.range(RendObj::Descriptors);
+        let (ta_gva, _) = lay.range(RendObj::TaKickRing);
+        assert_eq!(desc_bytes, (slots as u64) * (SKSM_RENDER_DESC_STRIDE as u64));
+        assert!(desc_gva + desc_bytes <= ta_gva + crate::target::G17P_WIDE_RENDER_CTRL_STRIDE);
+
+        let non_wide = SksmRenderLayout::new(cmd::PbLayout::new(false, 8 << 30), 0);
+        let (nw_desc_gva, nw_desc_bytes) = non_wide.range(RendObj::Descriptors);
+        let (nw_pool_gva, nw_pool_bytes) = non_wide.range(RendObj::Pool);
+        assert!(nw_pool_bytes > 0 && nw_desc_gva + nw_desc_bytes <= nw_pool_gva);
+
+        let mut pb_buf = KVVec::new();
+        pb_buf.resize(pb_layout.bytes(), 0u8, GFP_KERNEL).unwrap();
+        let (tvb_blocks, _, tvb_stride) = lay.tvb_geometry();
+        let tvb_gva = lay.range(RendObj::Tvb).0;
+        let mut block_gvas = [0u64; 48];
+        for (i, bva) in block_gvas.iter_mut().take(tvb_blocks).enumerate() {
+            *bva = tvb_gva + (i as u64) * tvb_stride;
+        }
+        cmd::encode_sksm_pb_graph(
+            &mut pb_buf,
+            pb_layout,
+            0xffff_fe00_1000_0000,
+            lay.range(RendObj::PbPageList).0,
+            metrics_gva,
+            0xffff_fe00_2000_0000,
+            &block_gvas[..tvb_blocks],
+            scratch_gva,
+            lay.range(RendObj::PbDiscard).0,
+            2,
+        );
+
+        // Scene 0 stays unallocated (`generation == 0`); slots 0..36 map to scenes 1..=36.
+        let scene0_gen = u64::from_le_bytes(pb_buf[0x3804c..0x38054].try_into().unwrap());
+        assert_eq!(scene0_gen, 0);
+
+        let mut seen_scratch = [false; SKSM_G17P_PB_SCRATCH_SLOTS];
+        let mut seen_metric = [0u64; SKSM_G17P_PB_SCRATCH_SLOTS];
+        let mut seen_retained = [false; SKSM_G17P_PB_SCRATCH_SLOTS];
+        let scratch_base = scratch_gva - 0x10_0000_0000;
+        for rslot in 0..slots {
+            let scene_idx = SKSM_PB_FIRST_SCENE + rslot;
+            assert!(scene_idx > 0 && scene_idx < SKSM_PB_SCENES);
+            let (pm_scratch, pm_metric) = cmd::sksm_scene_registers(
+                false,
+                scene_idx,
+                scratch_gva,
+                metrics_gva,
+                SKSM_G17P_PB_SCRATCH_SLOTS,
+                0x20,
+                4,
+            );
+            let scene_off = 0x38000 + scene_idx * cmd::SKSM_PB_SCENE_BYTES;
+            let pb_scene_metric = u64::from_le_bytes(
+                pb_buf[scene_off..scene_off + 0x08].try_into().unwrap(),
+            );
+            assert_eq!(pb_scene_metric, metrics_gva + (scene_idx * 4) as u64);
+            let pb_scene_scratch = u64::from_le_bytes(
+                pb_buf[scene_off + 0x28..scene_off + 0x30].try_into().unwrap(),
+            );
+            assert_eq!(pm_scratch, pb_scene_scratch);
+            let idx = ((pm_scratch - scratch_base) / 0x20) as usize;
+            assert!(idx < SKSM_G17P_PB_SCRATCH_SLOTS && !seen_scratch[idx]);
+            seen_scratch[idx] = true;
+            assert!(!seen_metric[..rslot].contains(&pm_metric));
+            seen_metric[rslot] = pm_metric;
+            let ret_idx = retained_index(RETAINED_RENDER, (rslot + 1) as u64);
+            assert!(ret_idx < slots && !seen_retained[ret_idx]);
+            seen_retained[ret_idx] = true;
+        }
+        assert!(seen_scratch.iter().all(|&s| s));
+        assert!(seen_retained.iter().all(|&s| s));
+        // Slot 35 (scene 36) wraps cleanly onto scratch slot 0 without touching scene 0.
+        assert_eq!(
+            cmd::sksm_scene_registers(
+                false,
+                SKSM_PB_FIRST_SCENE + 35,
+                scratch_gva,
+                metrics_gva,
+                SKSM_G17P_PB_SCRATCH_SLOTS,
+                0x20,
+                4,
+            )
+            .0,
+            scratch_base
+        );
+        // Dual-pair sibling retained ring stays 32-deep with zero collisions.
+        let mut seen_sib = [false; 32];
+        for i in 0..32usize {
+            let idx = retained_index(RETAINED_SIBLING, (i + 1) as u64);
+            assert!(idx < 32 && !seen_sib[idx]);
+            seen_sib[idx] = true;
+        }
+        assert!(seen_sib.iter().all(|&s| s));
     }
 
     #[test]
