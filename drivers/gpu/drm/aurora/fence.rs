@@ -475,18 +475,52 @@ impl EngineTime {
     }
 
     fn add_union(&self, engine: usize, start: u64, end: u64, covered: &mut [u64; 3]) {
-        if start == 0 || end <= start {
-            return;
+        if let Some((from, to)) = advance_covered(covered, engine, start, end) {
+            self.add(engine, from, to);
         }
-        let mark = &mut covered[engine];
-        let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
-        let from = if mark.saturating_sub(start) > limit { start } else { start.max(*mark) };
-        if from >= end {
-            return;
-        }
-        *mark = end;
-        self.add(engine, from, end);
     }
+}
+
+fn advance_covered(
+    covered: &mut [u64; 3],
+    engine: usize,
+    start: u64,
+    end: u64,
+) -> Option<(u64, u64)> {
+    if start == 0 || end <= start {
+        return None;
+    }
+    let mark = &mut covered[engine];
+    let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
+    let from = if mark.saturating_sub(start) > limit { start } else { start.max(*mark) };
+    if from >= end {
+        return None;
+    }
+    *mark = end;
+    Some((from, end))
+}
+
+/// On G17P, firmware records compute `t[0]` before stamp waits resolve and reports render passes
+/// as `[TA_start, FS_end]` across any dependency wait gap. Clamp `start` forward against any
+/// waited producer's retired firmware end tick (when present at retire time; late-arriving compute
+/// records do not retroactively publish `end_ticks` after the fence leaves the slot) and this
+/// slot's already-covered engine mark (ignoring discontinuities past `DISCONTINUITY_S`), capped at
+/// `end` so a valid measured pass never turns unmeasured.
+fn clamp_g17p_start(fw_times: FwTimes, start: u64, end: u64, dep_end: u64, covered: u64) -> u64 {
+    if !matches!(fw_times, FwTimes::G17pCompute(_) | FwTimes::G17pRender(_))
+        || start == 0
+        || end <= start
+    {
+        return start;
+    }
+    let limit = COMMAND_TIMESTAMP_HZ * DISCONTINUITY_S;
+    let mut floor = start;
+    for mark in [dep_end, covered] {
+        if mark > floor && mark.saturating_sub(start) <= limit {
+            floor = mark;
+        }
+    }
+    floor.min(end)
 }
 
 const DISCONTINUITY_S: u64 = 60;
@@ -497,6 +531,7 @@ const STAMP_RING_MASK: usize = STAMP_RING_SIZE - 1;
 pub(crate) struct AuroraFenceData {
     pub(crate) is_compute: bool,
     source: [AtomicU64; 3],
+    end_ticks: AtomicU64,
 }
 
 /// Memory for the fence of one command.
@@ -568,11 +603,33 @@ pub(crate) unsafe fn fw_source(raw: *mut bindings::dma_fence) -> Option<FwSource
     })
 }
 
+fn record_fence_end_ticks(fence: &Fence, end_ticks: u64) {
+    if end_ticks == 0 {
+        return;
+    }
+    // SAFETY: `fence` holds a live reference.
+    if let Some(d) = unsafe { aurora_data(fence.raw()) } {
+        d.end_ticks.store(end_ticks, Ordering::Release);
+    }
+}
+
+fn producer_end_ticks(producers: &[Option<Fence>; 2]) -> u64 {
+    let mut latest = 0u64;
+    for p in producers.iter().flatten() {
+        // SAFETY: `p` holds a live reference.
+        if let Some(d) = unsafe { aurora_data(p.raw()) } {
+            latest = latest.max(d.end_ticks.load(Ordering::Acquire));
+        }
+    }
+    latest
+}
+
 impl AuroraFenceData {
     const fn new(is_compute: bool) -> Self {
         Self {
             is_compute,
             source: [const { AtomicU64::new(0) }; 3],
+            end_ticks: AtomicU64::new(0),
         }
     }
 }
@@ -874,7 +931,7 @@ struct StampSlotInner {
     failed_unsettled: u64,
     covered: [u64; 3],
     host_ts_through: u64,
-    late_kicks: [u64; LATE_KICKS],
+    late_kicks: [LateKick; LATE_KICKS],
     late_next: usize,
     qos: Option<Arc<SksmQos>>,
     worker: *mut core::ffi::c_void,
@@ -884,6 +941,21 @@ struct StampSlotInner {
     held_qos_len: usize,
     initbm_live: Option<Arc<AtomicU32>>,
     held_traversal: u64,
+}
+
+#[derive(Copy, Clone)]
+struct LateKick {
+    kick: u64,
+    dep_end: u64,
+    g17p: bool,
+}
+
+impl LateKick {
+    const NONE: Self = Self {
+        kick: 0,
+        dep_end: 0,
+        g17p: false,
+    };
 }
 
 #[derive(Copy, Clone)]
@@ -1283,7 +1355,7 @@ impl StampSlot {
                 failed_unsettled: 0,
                 covered: [0; 3],
                 host_ts_through: 0,
-                late_kicks: [0; LATE_KICKS],
+                late_kicks: [LateKick::NONE; LATE_KICKS],
                 late_next: 0,
                 qos: None,
                 worker: core::ptr::null_mut(),
@@ -1902,10 +1974,24 @@ impl StampSlot {
         if kick == 0 || start == 0 || end < start {
             return;
         }
-        if let Some(late) = inner.late_kicks.iter_mut().find(|k| **k == kick) {
-            *late = 0;
+        if let Some(late) = inner.late_kicks.iter_mut().find(|k| k.kick == kick) {
+            let entry = *late;
+            *late = LateKick::NONE;
+            let eff_start = if entry.g17p {
+                clamp_g17p_start(
+                    FwTimes::G17pCompute([start, end]),
+                    start,
+                    end,
+                    entry.dep_end,
+                    inner.covered[ENGINE_COMPUTE],
+                )
+            } else {
+                start
+            };
             if let Some(usage) = inner.usage.as_ref() {
-                usage.charge(true, &[start, end, 0, 0], &mut inner.covered);
+                usage.charge(true, &[eff_start, end, 0, 0], &mut inner.covered);
+            } else {
+                advance_covered(&mut inner.covered, ENGINE_COMPUTE, eff_start, end);
             }
         }
     }
@@ -2555,10 +2641,37 @@ impl StampSlot {
                         g.failed_unsettled = 0;
                     }
                     let is_compute = g.ring[idx].is_compute;
+                    let dep_end = if failed.is_none() {
+                        producer_end_ticks(&g.ring[idx].producers)
+                    } else {
+                        0
+                    };
+                    let engine = if is_compute { ENGINE_COMPUTE } else { ENGINE_RENDER };
+                    let slot_covered = g.covered[engine];
+                    let clamped_words = words.map(|mut t| {
+                        match fw_times {
+                            FwTimes::G17pCompute(_) => {
+                                t[0] = clamp_g17p_start(
+                                    fw_times, t[0], t[1], dep_end, slot_covered,
+                                );
+                            }
+                            FwTimes::G17pRender(_) => {
+                                let s = clamp_g17p_start(
+                                    fw_times, t[0], t[3], dep_end, slot_covered,
+                                );
+                                t = [s, s, s, t[3]];
+                            }
+                            _ => {}
+                        }
+                        t
+                    });
+                    let clamped_ticks = clamped_words.filter(|t| fw_times.valid(t));
                     let run = self.heavy_run.load(Ordering::Relaxed);
-                    let run = match (is_compute, ticks.as_ref(), words.as_ref()) {
-                        (true, Some(t), _) => Some(heavy_run(run, t[0], t[1])),
-                        (false, _, Some(t)) if failed.is_none() => {
+                    // Skip shadowed passes whose clamped interval collapsed to zero so an
+                    // overlapped pass does not reset sustained()/heavy_run on a busy GPU.
+                    let run = match (is_compute, clamped_ticks.as_ref(), clamped_words.as_ref()) {
+                        (true, Some(t), _) if t[1] > t[0] => Some(heavy_run(run, t[0], t[1])),
+                        (false, _, Some(t)) if failed.is_none() && t[3] > t[0] => {
                             Some(render_heavy_run(run, t[0], t[3]))
                         }
                         _ => None,
@@ -2567,18 +2680,36 @@ impl StampSlot {
                         self.heavy_run.store(run, Ordering::Relaxed);
                     }
                     let inner = &mut *g;
-                    if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
+                    if let Some(t) = clamped_words.as_ref() {
                         if failed.is_none() {
-                            usage.charge(is_compute, t, &mut inner.covered);
+                            if let Some(usage) = inner.usage.as_ref() {
+                                usage.charge(is_compute, t, &mut inner.covered);
+                            } else if is_compute {
+                                advance_covered(&mut inner.covered, ENGINE_COMPUTE, t[0], t[1]);
+                            } else {
+                                advance_covered(&mut inner.covered, ENGINE_TILING, t[0], t[1]);
+                                advance_covered(&mut inner.covered, ENGINE_RENDER, t[2], t[3]);
+                            }
                         }
                     }
                     if failed.is_none() {
-                        let pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                        let raw_pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
                             (true, Some(t), _) if t[0] != 0 && t[1] > t[0] => Some((t[0], t[1])),
                             (false, _, Some(t)) if t[0] != 0 && t[3] > t[0] => Some((t[0], t[3])),
                             (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
                             _ => None,
                         };
+                        let pass = raw_pass.map(|(raw_s, raw_e)| {
+                            (
+                                clamp_g17p_start(fw_times, raw_s, raw_e, dep_end, slot_covered),
+                                raw_e,
+                            )
+                        });
+                        if let (Some((_, raw_e)), Some(f)) =
+                            (raw_pass, inner.ring[idx].fence.as_ref())
+                        {
+                            record_fence_end_ticks(f, raw_e);
+                        }
                         let cur_now_ns = if pass.is_none() && (gpu_ts != 0 || is_compute) {
                             now_ns()
                         } else {
@@ -2614,11 +2745,15 @@ impl StampSlot {
                         let owner = inner.ring[idx].owner.as_ref().filter(|_| is_compute);
                         if let Some(owner) = owner {
                             let dur_us = match pass {
-                                Some((start, end)) => {
-                                    (shim::counter_to_ns(end - start, COMMAND_TIMESTAMP_HZ) / 1000)
+                                Some((start, end)) if end > start => {
+                                    (shim::counter_to_ns(
+                                        end - start,
+                                        COMMAND_TIMESTAMP_HZ,
+                                    ) / 1000)
                                         .max(1)
                                         .min(u64::from(u32::MAX)) as u32
                                 }
+                                Some(_) => 0,
                                 None => {
                                     let started = inner.ring[idx]
                                         .published_ns
@@ -2646,7 +2781,11 @@ impl StampSlot {
                         )
                     {
                         let at = inner.late_next % LATE_KICKS;
-                        inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
+                        inner.late_kicks[at] = LateKick {
+                            kick: inner.ring[idx].kick & 0xff_ffff_ffff,
+                            dep_end,
+                            g17p: matches!(inner.ring[idx].fw_times, FwTimes::G17pCompute(_)),
+                        };
                         inner.late_next = inner.late_next.wrapping_add(1);
                     }
                     if let Some(ts_node) = g.ring[idx].timestamps.take() {

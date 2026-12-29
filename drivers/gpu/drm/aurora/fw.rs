@@ -4481,7 +4481,6 @@ pub(crate) struct FeedDetector {
     last_end: AtomicU64,
     prev_end: AtomicU64,
     covered_lo: AtomicU64,
-    last_start: AtomicU64,
     global_run_start: AtomicU64,
     global_run_busy: AtomicU64,
     exec_ticks: AtomicU64,
@@ -4537,7 +4536,6 @@ impl FeedDetector {
                 last_end: AtomicU64::new(0),
                 prev_end: AtomicU64::new(0),
                 covered_lo: AtomicU64::new(0),
-                last_start: AtomicU64::new(0),
                 global_run_start: AtomicU64::new(0),
                 global_run_busy: AtomicU64::new(0),
                 exec_ticks: AtomicU64::new(0),
@@ -4594,6 +4592,11 @@ impl FeedDetector {
         self.note_pass_tier(context, start, end, now_ns, true, ultra_light);
     }
 
+    /// Record a retired GPU pass in `[start, end]` firmware ticks.
+    ///
+    /// Live firmware callers serialize invocations under `Firmware::slots.lock()`; the
+    /// `(last_end, prev_end, covered_lo)` union tracks the latest single trailing gap so
+    /// overlapping or out-of-order retirements never double-count `exec_ticks`.
     pub(crate) fn note_pass_tier(
         &self,
         context: u32,
@@ -4608,11 +4611,6 @@ impl FeedDetector {
         }
         if start == 0 || end <= start || self.max_refill_ticks == 0 { return; }
         let pass = end - start;
-        let prev_start = if measured {
-            self.last_start.fetch_max(start, Ordering::AcqRel)
-        } else {
-            0
-        };
         let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
         let old_covered_lo = self.covered_lo.load(Ordering::Acquire);
         let old_prev_end = self.prev_end.load(Ordering::Acquire);
@@ -4644,8 +4642,8 @@ impl FeedDetector {
         };
         let union_add = prefix.saturating_add(suffix);
         if global_prev != 0 && end <= global_prev {
-            if measured {
-                self.exec_ticks.fetch_add(pass, Ordering::Relaxed);
+            if measured && prefix > 0 {
+                self.exec_ticks.fetch_add(prefix, Ordering::Relaxed);
             }
             if prefix > 0 {
                 let mut g_rs = self.global_run_start.load(Ordering::Acquire);
@@ -4691,14 +4689,8 @@ impl FeedDetector {
             }
             return;
         }
-        let ooo_start = prev_start != 0 && start < prev_start;
-        if measured {
-            let add = if ooo_start {
-                pass
-            } else {
-                end - start.max(global_prev)
-            };
-            self.exec_ticks.fetch_add(add, Ordering::Relaxed);
+        if measured && union_add > 0 {
+            self.exec_ticks.fetch_add(union_add, Ordering::Relaxed);
         }
         let was_ultra = self.was_ultra_light.swap(ultra_light, Ordering::AcqRel);
         let hold_now = self.duty_hold.load(Ordering::Acquire);

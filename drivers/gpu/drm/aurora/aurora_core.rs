@@ -15063,7 +15063,7 @@ mod tests {
 
         // Sustained single-context stream in the turnaround/refill-exposed regime sets
         // wanted() while skipping bound_until; sustained() must still keep M5 at FULL_EFFORT.
-        let exposed = fw::FeedDetector::new_gated(HZ);
+        let exposed = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 2_000_000_000u64;
         for _ in 0..16 {
@@ -15083,7 +15083,7 @@ mod tests {
         assert_eq!(m5_submission_effort(true, &e), 0);
 
         // Sustained GPU-bound stream sets bound() while leaving wanted() false.
-        let bound = fw::FeedDetector::new_gated(HZ);
+        let bound = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 3_000_000_000u64;
         for _ in 0..16 {
@@ -15100,7 +15100,7 @@ mod tests {
         assert!(e.note_bound(false));
 
         // Paced 60 Hz desktop compositing (gap >= 2 ms) leaves sustained() false -> effort 0.
-        let paced = fw::FeedDetector::new_gated(HZ);
+        let paced = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 4_000_000_000u64;
         for _ in 0..16 {
@@ -15114,7 +15114,7 @@ mod tests {
         assert_eq!(m5_submission_effort(true, &e), 0);
 
         // Short single-context burst (< 8 ms min run) leaves sustained() false -> effort 0.
-        let burst = fw::FeedDetector::new_gated(HZ);
+        let burst = ok!(fw::FeedDetector::new_boxed(HZ));
         let mut t = 100_000u64;
         let mut now = 5_000_000_000u64;
         for _ in 0..8 {
@@ -16332,36 +16332,36 @@ mod tests {
         // Out-of-order retirements across QIDs (QID 1 newer [3.0, 3.3] ms before QID 2 older
         // [0.5, 3.2] ms with end <= global_prev, QID 1 [3.0, 3.3] ms before QID 2 [0.5, 3.4] ms
         // with end > global_prev && start < prev_start, and disjoint QID 1 [2.0, 2.2] ms before
-        // QID 2 [1.0, 1.2] ms) must NOT poison unmeasured_pass and must conservatively accumulate
-        // measured execution time (never under-counting; ClpcBusyShare clamps to wall).
+        // QID 2 [1.0, 1.2] ms) must NOT poison unmeasured_pass and must accumulate only the
+        // uncovered timeline union without double-counting overlapped intervals.
         let det_ooo_end = ok!(fw::FeedDetector::new_boxed(HZ));
         det_ooo_end.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
         det_ooo_end.note_pass(2, 500 * US_TICKS, 3200 * US_TICKS, T0 + 1, true);
         let (exec_end, unm_end) = det_ooo_end.take_clpc_exec();
-        eqs!(exec_end => 3_000_000, unm_end => false);
+        eqs!(exec_end => 2_800_000, unm_end => false);
         let mut s_ooo_end = ClpcBusyShare::new();
         eqs!(s_ooo_end.on_publish(T0) => None);
         s_ooo_end.record_exec(exec_end, unm_end);
         eqs!(s_ooo_end.on_drain(T0 + 40_000_000) => None);
         eqs!(s_ooo_end.on_publish(T0 + 100_000_000) => None);
         eqs!(s_ooo_end.on_drain(T0 + 140_000_000) => None); // 80 ms / 200 ms = 400 permille wall
-        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(15)));
+        eqs!(s_ooo_end.on_service(T0 + WIN, false) => Some(A::Set(14)));
 
         let det_ooo_start = ok!(fw::FeedDetector::new_boxed(HZ));
         det_ooo_start.note_pass(1, 3000 * US_TICKS, 3300 * US_TICKS, T0, true);
         det_ooo_start.note_pass(2, 500 * US_TICKS, 3400 * US_TICKS, T0 + 1, true);
         let (exec_start, unm_start) = det_ooo_start.take_clpc_exec();
-        eqs!(exec_start => 3_200_000, unm_start => false);
+        eqs!(exec_start => 2_900_000, unm_start => false);
         let mut s_ooo_start = ClpcBusyShare::new();
         eqs!(s_ooo_start.on_publish(T0) => None);
         s_ooo_start.record_exec(exec_start, unm_start);
         eqs!(s_ooo_start.on_drain(T0 + 40_000_000) => None);
         eqs!(s_ooo_start.on_publish(T0 + 100_000_000) => None);
         eqs!(s_ooo_start.on_drain(T0 + 140_000_000) => None);
-        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(16)));
+        eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(14)));
 
         // Multi-client disjoint QID-order out-of-order retirement (QID 1 newer before QID 2 older),
-        // exact overlap (conservative sum clamped to wall), and end <= start edge cases.
+        // exact overlap (must not double-count), and end <= start edge cases.
         let det_qid = ok!(fw::FeedDetector::new_boxed(HZ));
         det_qid.note_pass(1, 2000 * US_TICKS, 2200 * US_TICKS, T0, true); // +200 us
         det_qid.note_pass(2, 1000 * US_TICKS, 1200 * US_TICKS, T0 + 1, true); // +200 us
@@ -16370,7 +16370,7 @@ mod tests {
         det_qid.note_pass(2, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 3, true); // exact overlap
         det_qid.note_pass(1, 4000 * US_TICKS, 4000 * US_TICKS, T0 + 4, true); // end == start
         det_qid.note_pass(1, 4500 * US_TICKS, 4200 * US_TICKS, T0 + 5, true); // end < start
-        eqs!(det_qid.take_clpc_exec() => (400_000, false));
+        eqs!(det_qid.take_clpc_exec() => (200_000, false));
 
         // (b) StampSlot::retire_hardirq_with_feed flags measured=true with HW timestamps
         // and measured=false when HW timestamps are missing (synthetic, zero gpu_ts, or failed).
@@ -17214,6 +17214,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_g17p_stamp_wait_and_ooo_exec_accounting() {
+        use fence::{FwTimes, COMMAND_TIMESTAMP_HZ as HZ, ENGINE_COMPUTE, ENGINE_RENDER};
+        use kernel::sync::Arc;
+        const US: u64 = HZ / 1_000_000;
+
+        // (a) Replay G17P fw 27.2.0 ooo_start stamp-wait pattern at ~48.9% true GPU busy:
+        // each 10 ms frame runs 4890 us of real work (renders + dependent computes whose raw
+        // G17pCompute t[0] was stamped at frame kickoff before stamp waits resolved), followed by
+        // 5110 us idle. FeedDetector exec_ticks must reflect the true ~48.9% union instead of
+        // inflating past 100% on repeated ooo_start retirements.
+        let det_mid = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut t_us = 10_000u64;
+        for _ in 0..20u32 {
+            let now_ns = (t_us + 5_000) * 1_000;
+            // Render R1: [0, 1500] us, R2: [1500, 3000] us, R3: [3000, 4500] us.
+            det_mid.note_pass(1, t_us * US, (t_us + 1_500) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 1_500) * US, (t_us + 3_000) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 3_000) * US, (t_us + 4_500) * US, now_ns, true);
+            // Compute C1 waited on R3 (raw t[0] stamped at +20 us, ran [4500, 4890] us) and
+            // C2 finished earlier inside [1500, 3000] us with raw t[0] at +10 us: both trigger
+            // ooo_start / end <= global_prev.
+            det_mid.note_pass(1, (t_us + 20) * US, (t_us + 4_890) * US, now_ns, true);
+            det_mid.note_pass(1, (t_us + 10) * US, (t_us + 2_900) * US, now_ns, true);
+            t_us += 10_000;
+        }
+        let (exec_ns, unm) = det_mid.take_clpc_exec();
+        eqs!(unm => false, exec_ns => 20 * 4_890_000);
+
+        // (b) StampSlot clamps G17pCompute and G17pRender start against waited producer end_ticks
+        // and same-slot covered high-water mark for fdinfo EngineTime, FeedDetector, and
+        // ComputeOwner EWMA, without turning same-tick completions unmeasured.
+        let usage = ok!(Arc::new(fence::EngineTime::new(), GFP_KERNEL));
+        let rend_slot = stamp_slot!(32);
+        let comp_slot = stamp_slot!(33);
+        rend_slot.set_usage(Arc::clone(&usage));
+        comp_slot.set_usage(Arc::clone(&usage));
+        let det_slot = ok!(fw::FeedDetector::new_boxed(HZ));
+        let owner = ok!(fence::ComputeOwner::new(2_000));
+
+        // Prior pass P0 at [1000, 2000] us followed by a 3 ms idle gap [2000, 5000] us.
+        // R1 runs [5000, 5600] us; C1 waits on R1, had raw t[0] stamped early at 2200 us
+        // (crossing the idle gap), and actually ran [5600, 5700] us (100 us). Without start
+        // clamping, C1 would claim 2800 us of fake work inside the [2000, 5000] us idle gap.
+        det_slot.note_pass(1, 1_000 * US, 2_000 * US, 2_000_000, true);
+        let r1_ticks = [5_000 * US, 5_600 * US];
+        let (f_r1, s_r1) = ok!(c4_slot_push(
+            &rend_slot,
+            false,
+            FwTimes::G17pRender(r1_ticks.as_ptr()),
+        ));
+        let mut c1_prep = ok!(comp_slot.prepare(true));
+        c1_prep.owner = Some(owner.clone());
+        let (f_c1, s_c1) = ok!(comp_slot.push_full(
+            &mut c1_prep,
+            None,
+            FwTimes::G17pCompute([2_200 * US, 5_700 * US]),
+        ));
+        comp_slot.set_producer(s_c1, &f_r1);
+
+        // R2 waits on C1, raw [5_100, 6_000] us -> clamped to [5_700, 6_000] us (300 us).
+        let r2_ticks = [5_100 * US, 6_000 * US];
+        let (_f_r2, s_r2) = ok!(c4_slot_push(
+            &rend_slot,
+            false,
+            FwTimes::G17pRender(r2_ticks.as_ptr()),
+        ));
+        rend_slot.set_producer(s_r2, &f_c1);
+        // R3 completes shadowed inside R2's covered window ([5_200, 6_000] -> [6_000, 6_000]):
+        // must not reset rend_slot.sustained() or add fake render time.
+        let r3_ticks = [5_200 * US, 6_000 * US];
+        let (_f_r3, s_r3) = ok!(c4_slot_push(
+            &rend_slot,
+            false,
+            FwTimes::G17pRender(r3_ticks.as_ptr()),
+        ));
+
+        // C2 back-to-back on comp_slot (no cross-slot producer), raw [5_200, 5_850] us ->
+        // clamped by same-slot covered (5_700 us) to [5_700, 5_850] us (150 us).
+        let (_f_c2, _s_c2) = ok!(c4_slot_push(
+            &comp_slot,
+            true,
+            FwTimes::G17pCompute([5_200 * US, 5_850 * US]),
+        ));
+        // C3 completes at the same tick as C2 (raw [5_300, 5_850] us): 0 extra ns, stays measured,
+        // and must neither drag owner.ewma_us() toward 1 us nor drop comp_slot.sustained().
+        let mut c3_prep = ok!(comp_slot.prepare(true));
+        c3_prep.owner = Some(owner.clone());
+        let (_f_c3, s_c3) = ok!(comp_slot.push_full(
+            &mut c3_prep,
+            None,
+            FwTimes::G17pCompute([5_300 * US, 5_850 * US]),
+        ));
+
+        eqs!(rend_slot.retire_hardirq_with_feed(s_r1, 6_000 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 5_600_000, m);
+        }) => 1);
+        eqs!(comp_slot.retire_hardirq_with_feed(s_c1, 6_000 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 5_700_000, m);
+        }) => 1);
+        eqs!(owner.ewma_us() => 100);
+        eqs!(rend_slot.retire_hardirq_with_feed(s_r3, 6_100 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 6_000_000, m);
+        }) => 2);
+        eqs!(comp_slot.retire_hardirq_with_feed(s_c3, 6_200 * US, |a, b, m| {
+            det_slot.note_pass(1, a, b, 6_000_000, m);
+        }) => 2);
+        // True fdinfo: R1 (600 us) + R2 (300 us) = 900 us; C1 (100 us) + C2 (150 us) = 250 us.
+        // True global union: P0 [1000, 2000] + [5000, 6000] = 2000 us, unmeasured = false.
+        // Shadowed R3/C3 kept owner EWMA (100 us) and sustained() on both slots intact.
+        eqs!(
+            owner.ewma_us() => 100,
+            usage.ns(ENGINE_RENDER) => 900_000,
+            usage.ns(ENGINE_COMPUTE) => 250_000,
+            det_slot.take_clpc_exec() => (2_000_000, false),
+        );
+        checks!(rend_slot.sustained(), comp_slot.sustained());
+
+        // (c) Contrasting saturated workload: continuous overlapping renders + computes at 100%
+        // GPU busy must still report full union exec_ticks and engage bound() / force_full_effort.
+        let det_sat = ok!(fw::FeedDetector::new_boxed(HZ));
+        let mut st_us = 10_000u64;
+        for _ in 0..40u32 {
+            let now_ns = (st_us + 1_000) * 1_000;
+            det_sat.note_pass(2, st_us * US, (st_us + 1_000) * US, now_ns, true);
+            det_sat.note_pass(2, (st_us + 400) * US, (st_us + 1_000) * US, now_ns, true);
+            st_us += 1_000;
+        }
+        let sat_end_ns = st_us * 1_000;
+        let (sat_exec, sat_unm) = det_sat.take_clpc_exec();
+        eqs!(sat_unm => false, sat_exec => 40_000_000);
+        checks!(det_sat.bound(sat_end_ns), det_sat.force_full_effort(sat_end_ns));
     }
 
     #[test]
