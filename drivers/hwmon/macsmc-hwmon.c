@@ -3066,7 +3066,7 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 
 	tz = thermal_zone_device_register_with_trips("macsmc_fans", trips,
 						     ARRAY_SIZE(trips), hwmon,
-						     &macsmc_fan_zone_ops, &params, 0, 3000);
+						     &macsmc_fan_zone_ops, &params, 0, 5000);
 	if (IS_ERR(tz))
 		return tz;
 	ret = devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
