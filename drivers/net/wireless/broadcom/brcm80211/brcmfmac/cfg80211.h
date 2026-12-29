@@ -417,7 +417,7 @@ struct brcmf_cfg80211_wowl {
 struct brcmf_ps_nap {
 	struct delayed_work work;
 	struct mutex lock;
-	/* Serialises napping, kicked, paused, last_tx and work re-arming. */
+	/* Serialises napping, kicked, paused, last_tx, kick_tx_count and work re-arming. */
 	spinlock_t kick_lock;
 	atomic_long_t unicast_rx;
 	atomic_long_t unicast_tx;
@@ -425,7 +425,14 @@ struct brcmf_ps_nap {
 	unsigned long stamp;
 	unsigned long last_tx;
 	u32 applied_ret_ms;
+	u32 applied_bcn_ret_ms;
+	u8 applied_dtim;
 	u8 idle_ticks;
+	u8 deep_idle_ticks;
+	u8 kick_tx_count;
+	bool dtim_unsupported;
+	bool bcn_ret_unsupported;
+	bool dtim_prd_valid;
 	bool armed;
 	bool up;
 	bool napping;

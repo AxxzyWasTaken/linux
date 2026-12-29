@@ -108,29 +108,32 @@
  * awake across typical regional WAN round trips instead of sleeping
  * mid-handshake and waiting for the next beacon.
  */
-#define BRCMF_PS_NAP_TIMEOUT_MS		50
+#define BRCMF_PS_NAP_TIMEOUT_MS		20
+#define BRCMF_PS_NAP_DEEP_TIMEOUT_MS	10
 /*
- * Three-tier load-adaptive PM2 return for the primary station interface
- * driven by unicast frames only (so noisy LAN mDNS/ARP broadcast bursts
- * never prevent entering or staying in the quiet tier):
+ * Four-tier load-adaptive PM2 return for the primary station interface driven
+ * by unicast frames only (excluding LAN mDNS/ARP broadcast bursts):
  *
- *  - Quiet (<= 8 unicast fps for 3 consecutive 1 s samples): 50 ms, DTIM=1.
- *    Idle chatter (NTP, VPN keepalives, 1 Hz pings) and LAN broadcasts stay here.
- *  - Interactive (woken immediately by >= 2 unicast TX within 250 ms, or
- *    9..250 unicast fps, or holding across pauses shorter than 3 s): 200 ms.
- *  - Bulk (> 250 unicast fps): 2000 ms, preserving full LAN/WAN bulk throughput.
- *
- * The periodic sampler runs on a deferrable timer so it never wakes an
- * idle CPU, while the lockless TX fast-wake hint pulls the work forward
- * immediately when interactive traffic resumes from the quiet tier.
- * DTIM beacon skipping is intentionally left off (bcn_li_dtim=1) while awake
- * so the radio does not multiply the AP's DTIM interval on inbound frames.
+ *  - Deep idle (<= 8 unicast fps for 3 consecutive 1 s samples): 10 ms PM2,
+ *    10 ms beacon return, bcn_li_dtim=3 (capped by AP DTIM period).
+ *  - Quiet (9..25 unicast fps for 3 consecutive 1 s samples): 20 ms PM2,
+ *    10 ms beacon return, DTIM=1. Background VPN/Tailscale/NTP keepalives
+ *    stay here instead of pinning 200 ms.
+ *  - Interactive (woken immediately by >= 8 unicast TX within 250 ms, or
+ *    26..250 unicast fps, or holding across pauses shorter than 3 s): 200 ms,
+ *    50 ms beacon return, DTIM=1.
+ *  - Bulk (> 250 unicast fps): 2000 ms, preserving full LAN/WAN throughput.
  */
-#define BRCMF_PS_NAP_IDLE_FPS		8
+#define BRCMF_PS_NAP_DEEP_IDLE_FPS	8
+#define BRCMF_PS_NAP_IDLE_FPS		25
 #define BRCMF_PS_NAP_BULK_FPS		250
 #define BRCMF_PS_NAP_IDLE_TICKS		3
+#define BRCMF_PS_NAP_IDLE_DTIM		3
 #define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
+#define BRCMF_PS_NAP_BCN_RET_MS		10
+#define BRCMF_PS_NAP_BCN_RET_DEFAULT_MS	50
 #define BRCMF_PS_NAP_KICK_WINDOW	(HZ / 4)
+#define BRCMF_PS_NAP_KICK_TX_COUNT	8
 #define BRCMF_PS_NAP_SAMPLE_MS		1000
 #define BRCMF_RXCHAIN_PS_QUIET_TIME	5
 #define BRCMF_RXCHAIN_PS_PPS		10
@@ -3999,6 +4002,61 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return -ENOENT;
 }
 
+/* Call with ps_nap.lock held. Best-effort beacon listen/return update. */
+static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_if *ifp, u8 dtim, u32 bcn_ret)
+{
+	s32 fwerr = 0;
+	int err;
+
+	if (!cfg->ps_nap.dtim_unsupported && cfg->ps_nap.applied_dtim != dtim) {
+		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0,
+						    &fwerr);
+		if (!err)
+			err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim",
+							    dtim, &fwerr);
+		if (err) {
+			if ((err == -EBADE &&
+			     fwerr == -BRCMF_FW_UNSUPPORTED) ||
+			    err == -EOPNOTSUPP) {
+				brcmf_dbg(INFO,
+					  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
+					  dtim, err, fwerr);
+				cfg->ps_nap.dtim_unsupported = true;
+			} else {
+				brcmf_dbg(INFO,
+					  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
+					  dtim, err, fwerr);
+			}
+		} else {
+			cfg->ps_nap.applied_dtim = dtim;
+		}
+	}
+
+	if (cfg->ps_nap.bcn_ret_unsupported ||
+	    cfg->ps_nap.applied_bcn_ret_ms == bcn_ret)
+		return;
+
+	fwerr = 0;
+	err = brcmf_fil_iovar_int_set_fwerr(ifp, "pm2_bcn_sleep_ret", bcn_ret,
+					    &fwerr);
+	if (err) {
+		if ((err == -EBADE && fwerr == -BRCMF_FW_UNSUPPORTED) ||
+		    err == -EOPNOTSUPP) {
+			brcmf_dbg(INFO,
+				  "adaptive pm2_bcn_sleep_ret=%u unsupported (%d, fw %d), disabling\n",
+				  bcn_ret, err, fwerr);
+			cfg->ps_nap.bcn_ret_unsupported = true;
+		} else {
+			brcmf_dbg(INFO,
+				  "adaptive pm2_bcn_sleep_ret=%u failed (%d, fw %d), will retry\n",
+				  bcn_ret, err, fwerr);
+		}
+		return;
+	}
+	cfg->ps_nap.applied_bcn_ret_ms = bcn_ret;
+}
+
 static void brcmf_ps_nap_clear_kick(struct brcmf_cfg80211_info *cfg,
 				    bool pause)
 {
@@ -4010,6 +4068,7 @@ static void brcmf_ps_nap_clear_kick(struct brcmf_cfg80211_info *cfg,
 	WRITE_ONCE(cfg->ps_nap.napping, false);
 	cfg->ps_nap.kicked = false;
 	cfg->ps_nap.last_tx = 0;
+	cfg->ps_nap.kick_tx_count = 0;
 	spin_unlock_irqrestore(&cfg->ps_nap.kick_lock, flags);
 }
 
@@ -4021,9 +4080,9 @@ static unsigned long brcmf_ps_nap_frames(struct brcmf_cfg80211_info *cfg)
 
 /*
  * Fast-wake hint from the primary station TX path. Records the unicast TX
- * frame and, while in the quiet tier, pulls the sampler forward immediately
- * on two unicast TX frames within BRCMF_PS_NAP_KICK_WINDOW without waking on
- * lone 1 Hz background keepalives.
+ * frame and, while in a quiet tier, pulls the sampler forward immediately on
+ * BRCMF_PS_NAP_KICK_TX_COUNT unicast TX frames within BRCMF_PS_NAP_KICK_WINDOW
+ * without waking on 1-2 packet VPN/DNS/NTP background keepalives.
  */
 void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg)
 {
@@ -4041,13 +4100,18 @@ void brcmf_ps_nap_tx_kick(struct brcmf_cfg80211_info *cfg)
 		now = jiffies ?: 1;
 		if (cfg->ps_nap.last_tx &&
 		    now - cfg->ps_nap.last_tx <= BRCMF_PS_NAP_KICK_WINDOW) {
-			WRITE_ONCE(cfg->ps_nap.napping, false);
-			cfg->ps_nap.kicked = true;
-			cfg->ps_nap.last_tx = 0;
-			mod_delayed_work(system_power_efficient_wq,
-					 &cfg->ps_nap.work, 0);
+			cfg->ps_nap.kick_tx_count++;
+			if (cfg->ps_nap.kick_tx_count >= BRCMF_PS_NAP_KICK_TX_COUNT) {
+				WRITE_ONCE(cfg->ps_nap.napping, false);
+				cfg->ps_nap.kicked = true;
+				cfg->ps_nap.last_tx = 0;
+				cfg->ps_nap.kick_tx_count = 0;
+				mod_delayed_work(system_power_efficient_wq,
+						 &cfg->ps_nap.work, 0);
+			}
 		} else {
 			cfg->ps_nap.last_tx = now;
+			cfg->ps_nap.kick_tx_count = 1;
 		}
 	}
 	spin_unlock_irqrestore(&cfg->ps_nap.kick_lock, flags);
@@ -4058,7 +4122,8 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 {
 	unsigned long flags;
 	bool want_nap = cfg->ps_nap.armed && cfg->ps_nap.up &&
-			cfg->ps_nap.applied_ret_ms == BRCMF_PS_NAP_TIMEOUT_MS;
+			cfg->ps_nap.applied_ret_ms > 0 &&
+			cfg->ps_nap.applied_ret_ms <= BRCMF_PS_NAP_TIMEOUT_MS;
 
 	cfg->ps_nap.frames = brcmf_ps_nap_frames(cfg);
 	cfg->ps_nap.stamp = jiffies;
@@ -4066,6 +4131,7 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 	cfg->ps_nap.paused = false;
 	cfg->ps_nap.kicked = false;
 	cfg->ps_nap.last_tx = 0;
+	cfg->ps_nap.kick_tx_count = 0;
 	WRITE_ONCE(cfg->ps_nap.napping, want_nap);
 	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
@@ -4084,10 +4150,12 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
 		return;
 
 	cfg->ps_nap.idle_ticks = BRCMF_PS_NAP_IDLE_TICKS;
+	cfg->ps_nap.deep_idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
+	cfg->ps_nap.applied_dtim = 0;
+	cfg->ps_nap.applied_bcn_ret_ms = 0;
 	brcmf_ps_nap_clear_kick(cfg, false);
-	/* Ensure DTIM beacon skipping stays off while awake (best-effort). */
-	brcmf_fil_iovar_int_set(ifp, "bcn_li_bcn", 0);
-	brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", 1);
+	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				    BRCMF_PS_NAP_TIMEOUT_MS)) {
 		/* Leave applied_ret_ms 0 so the next sample retries. */
@@ -4117,16 +4185,40 @@ static void brcmf_ps_nap_pause(struct brcmf_cfg80211_info *cfg)
  */
 static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
 {
+	bool restore_dtim = false;
+
 	mutex_lock(&cfg->ps_nap.lock);
+	if (cfg->ps_nap.up &&
+	    (cfg->ps_nap.applied_dtim > 1 ||
+	     (!cfg->ps_nap.bcn_ret_unsupported &&
+	      cfg->ps_nap.applied_bcn_ret_ms &&
+	      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+		restore_dtim = true;
 	if (disarm)
 		cfg->ps_nap.armed = false;
 	else
 		cfg->ps_nap.up = false;
 	cfg->ps_nap.idle_ticks = BRCMF_PS_NAP_IDLE_TICKS;
+	cfg->ps_nap.deep_idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
 	brcmf_ps_nap_clear_kick(cfg, false);
 	mutex_unlock(&cfg->ps_nap.lock);
 	/* The work rechecks armed and up under the lock and does not requeue. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	if (restore_dtim) {
+		struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+
+		mutex_lock(&cfg->ps_nap.lock);
+		if (ifp && check_vif_up(ifp->vif) &&
+		    (cfg->ps_nap.applied_dtim > 1 ||
+		     (!cfg->ps_nap.bcn_ret_unsupported &&
+		      cfg->ps_nap.applied_bcn_ret_ms &&
+		      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
 }
 
 static void brcmf_ps_nap_work(struct work_struct *work)
@@ -4136,9 +4228,10 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 			     ps_nap.work);
 	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
 	unsigned long frames, delta_frames, now = jiffies, dt, flags;
-	bool kicked, paused, want_nap, requeue_now;
+	bool kicked, paused, want_nap, requeue_now, queried_dtim = false;
 	u64 fps;
-	u32 want_ret;
+	u32 want_ret, want_bcn_ret;
+	u8 want_dtim;
 
 	mutex_lock(&cfg->ps_nap.lock);
 	if (!cfg->ps_nap.armed || !cfg->ps_nap.up || !ifp ||
@@ -4163,6 +4256,10 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 
 	if (kicked) {
 		cfg->ps_nap.idle_ticks = 0;
+		cfg->ps_nap.deep_idle_ticks = 0;
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
 		if (delta_frames >= BRCMF_PS_NAP_BULK_FPS / 4 && dt &&
 		    div64_ul((u64)delta_frames * HZ, dt) > BRCMF_PS_NAP_BULK_FPS)
 			want_ret = BRCMF_PS_MAX_TIMEOUT_MS;
@@ -4180,30 +4277,80 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 			cfg->ps_nap.idle_ticks = 0;
 		}
 
-		if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS)
+		if (fps <= BRCMF_PS_NAP_DEEP_IDLE_FPS) {
+			if (cfg->ps_nap.deep_idle_ticks < BRCMF_PS_NAP_IDLE_TICKS)
+				cfg->ps_nap.deep_idle_ticks++;
+		} else {
+			cfg->ps_nap.deep_idle_ticks = 0;
+		}
+
+		if (cfg->ps_nap.deep_idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
+			want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+			if (!cfg->ps_nap.dtim_unsupported &&
+			    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+				if (cfg->ps_nap.dtim_prd_valid &&
+				    (cfg->ps_nap.bcn_ret_unsupported ||
+				     cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS)) {
+					want_dtim = cfg->ps_nap.applied_dtim ?: 1;
+				} else {
+					u32 dtim_prd = 1;
+
+					if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_DTIMPRD,
+								   &dtim_prd)) {
+						queried_dtim = true;
+						if (dtim_prd >= 1 && dtim_prd < 3)
+							want_dtim = min_t(int, BRCMF_PS_NAP_IDLE_DTIM,
+									  6 / (int)dtim_prd);
+						else
+							want_dtim = 1;
+					} else {
+						want_dtim = 1;
+					}
+				}
+			} else {
+				cfg->ps_nap.dtim_prd_valid = false;
+				want_dtim = 1;
+			}
+		} else if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
+			cfg->ps_nap.dtim_prd_valid = false;
 			want_ret = BRCMF_PS_NAP_TIMEOUT_MS;
-		else if (fps <= BRCMF_PS_NAP_BULK_FPS)
+			want_dtim = 1;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+		} else if (fps <= BRCMF_PS_NAP_BULK_FPS) {
+			cfg->ps_nap.dtim_prd_valid = false;
 			want_ret = BRCMF_PS_NAP_BUSY_TIMEOUT_MS;
-		else
+			want_dtim = 1;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		} else {
+			cfg->ps_nap.dtim_prd_valid = false;
 			want_ret = BRCMF_PS_MAX_TIMEOUT_MS;
+			want_dtim = 1;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		}
 	}
+
+	brcmf_ps_nap_set_dtim(cfg, ifp, want_dtim, want_bcn_ret);
+	if (queried_dtim)
+		cfg->ps_nap.dtim_prd_valid = true;
 
 	if (want_ret != cfg->ps_nap.applied_ret_ms &&
 	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret", want_ret))
 		cfg->ps_nap.applied_ret_ms = want_ret;
 
 	/*
-	 * Re-enable TX fast-wake kicks only when we actually want the quiet
-	 * tier; if raising to 200/2000 ms transiently failed, let the 1 Hz
-	 * sampler retry instead of hammering firmware on every TX pair.
+	 * Re-enable TX fast-wake kicks when in either quiet tier (10 ms deep
+	 * or 20 ms light); if raising to 200/2000 ms transiently failed, let
+	 * the 1 Hz sampler retry.
 	 */
-	want_nap = want_ret == BRCMF_PS_NAP_TIMEOUT_MS &&
-		   cfg->ps_nap.applied_ret_ms == BRCMF_PS_NAP_TIMEOUT_MS;
+	want_nap = want_ret <= BRCMF_PS_NAP_TIMEOUT_MS &&
+		   cfg->ps_nap.applied_ret_ms == want_ret;
 	spin_lock_irqsave(&cfg->ps_nap.kick_lock, flags);
 	if (cfg->ps_nap.paused) {
 		WRITE_ONCE(cfg->ps_nap.napping, false);
 		cfg->ps_nap.kicked = false;
 		cfg->ps_nap.last_tx = 0;
+		cfg->ps_nap.kick_tx_count = 0;
 	} else {
 		requeue_now = cfg->ps_nap.kicked;
 		if (want_nap && !requeue_now) {
@@ -4211,6 +4358,7 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		} else {
 			WRITE_ONCE(cfg->ps_nap.napping, false);
 			cfg->ps_nap.last_tx = 0;
+			cfg->ps_nap.kick_tx_count = 0;
 		}
 		if (requeue_now)
 			mod_delayed_work(system_power_efficient_wq,
@@ -4315,7 +4463,11 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	} else if (nap) {
 		mutex_lock(&cfg->ps_nap.lock);
 		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+		cfg->ps_nap.applied_dtim = 1;
+		cfg->ps_nap.applied_bcn_ret_ms = 0;
 		cfg->ps_nap.idle_ticks = BRCMF_PS_NAP_IDLE_TICKS;
+		cfg->ps_nap.deep_idle_ticks = 0;
+		cfg->ps_nap.dtim_prd_valid = false;
 		cfg->ps_nap.armed = true;
 		/* Going down already stopped the sampler: leave it to up. */
 		if (cfg->ps_nap.up)
@@ -12171,6 +12323,19 @@ static int brcmf_ps_nap_test_set_dcmd(struct brcmf_pub *drvr, int ifidx,
 	return 0;
 }
 
+static int brcmf_ps_nap_test_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+					uint cmd, void *buf, uint len,
+					int *fwerr)
+{
+	if (fwerr)
+		*fwerr = 0;
+	if (cmd == BRCMF_C_GET_DTIMPRD && buf && len >= sizeof(__le32)) {
+		*(__le32 *)buf = cpu_to_le32(1);
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
 static void brcmf_ps_nap_test_cancel(void *data)
 {
 	struct brcmf_cfg80211_info *cfg = data;
@@ -12201,6 +12366,7 @@ brcmf_ps_nap_test_alloc(struct kunit *test)
 	ctx->bus_if.state = BRCMF_BUS_UP;
 	ctx->drvr->bus_if = &ctx->bus_if;
 	ctx->proto.set_dcmd = brcmf_ps_nap_test_set_dcmd;
+	ctx->proto.query_dcmd = brcmf_ps_nap_test_query_dcmd;
 	ctx->proto.pd = ctx;
 	ctx->drvr->proto = &ctx->proto;
 	ctx->drvr->if2bss[0] = 0;
@@ -12247,8 +12413,8 @@ static void brcmf_ps_nap_keepalive_and_tiers_test(struct kunit *test)
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
 	unsigned int i;
 
-	/* Background keepalive chatter (<= 8 unicast fps) and LAN broadcast/multicast
-	 * floods (ndev->stats.rx_packets) stay in the 50 ms quiet tier without DTIM skip.
+	/* Background keepalive chatter (<= 25 unicast fps) and LAN broadcast/multicast
+	 * floods (ndev->stats.rx_packets) stay in the 20 ms quiet tier without DTIM skip.
 	 */
 	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS + 2; i++) {
 		ctx->ndev->stats.rx_packets += 500;
@@ -12261,14 +12427,14 @@ static void brcmf_ps_nap_keepalive_and_tiers_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->dtim_calls, 0U);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
 
-	/* Interactive traffic (> 8 fps) enters the 200 ms tier and clears napping. */
+	/* Interactive traffic (> 25 fps) enters the 200 ms tier and clears napping. */
 	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_IDLE_FPS + 4);
 	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret,
 			(u32)BRCMF_PS_NAP_BUSY_TIMEOUT_MS);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.idle_ticks, 0U);
 
-	/* Brief quiet pauses hold 200 ms for 2 ticks, returning to 50 ms on the 3rd. */
+	/* Brief quiet pauses hold 200 ms for 2 ticks, entering deep 10 ms + DTIM=3 on the 3rd. */
 	for (i = 0; i < BRCMF_PS_NAP_IDLE_TICKS - 1; i++) {
 		brcmf_ps_nap_test_tick(ctx, 2);
 		KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_ret_ms,
@@ -12276,14 +12442,15 @@ static void brcmf_ps_nap_keepalive_and_tiers_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	}
 	brcmf_ps_nap_test_tick(ctx, 2);
-	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_NAP_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_NAP_DEEP_TIMEOUT_MS);
+	KUNIT_EXPECT_EQ(test, ctx->dtim_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
 
-	/* Bulk traffic (> 250 fps) jumps directly to 2000 ms. */
+	/* Bulk traffic (> 250 fps) jumps directly to 2000 ms and restores DTIM=1. */
 	brcmf_ps_nap_test_tick(ctx, BRCMF_PS_NAP_BULK_FPS + 50);
 	KUNIT_EXPECT_EQ(test, ctx->last_pm2_ret, (u32)BRCMF_PS_MAX_TIMEOUT_MS);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
-	KUNIT_EXPECT_EQ(test, ctx->dtim_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->cfg->ps_nap.applied_dtim, 1U);
 }
 
 static void brcmf_ps_nap_test_noop(struct work_struct *work)
@@ -12293,24 +12460,28 @@ static void brcmf_ps_nap_test_noop(struct work_struct *work)
 static void brcmf_ps_nap_tx_kick_test(struct kunit *test)
 {
 	struct brcmf_ps_nap_test_ctx *ctx = brcmf_ps_nap_test_alloc(test);
+	unsigned int i;
 
 	/* Use a no-op handler so mod_delayed_work(..., 0) cannot race assertions. */
 	INIT_DEFERRABLE_WORK(&ctx->cfg->ps_nap.work, brcmf_ps_nap_test_noop);
 
-	/* A lone unicast TX (e.g., 1 Hz keepalive) records timestamp but does not kick. */
-	brcmf_ps_nap_tx_kick(ctx->cfg);
-	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
-	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
-	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
+	/* Up to BRCMF_PS_NAP_KICK_TX_COUNT - 1 TX frames (VPN/DNS keepalive bursts) do not kick. */
+	for (i = 0; i < BRCMF_PS_NAP_KICK_TX_COUNT - 1; i++) {
+		brcmf_ps_nap_tx_kick(ctx->cfg);
+		KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
+		KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
+		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&ctx->cfg->ps_nap.work));
+	}
 
-	/* A second unicast TX outside the 250 ms window does not kick either. */
+	/* A burst expiring outside the 250 ms window resets the count without kicking. */
 	ctx->cfg->ps_nap.last_tx = (jiffies ?: 1) - (BRCMF_PS_NAP_KICK_WINDOW + 2);
 	brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.kicked);
 
-	/* Two unicast TX within the window wake the sampler to 200 ms, not 2000 ms. */
-	brcmf_ps_nap_tx_kick(ctx->cfg);
+	/* BRCMF_PS_NAP_KICK_TX_COUNT unicast TX within the window wake to 200 ms, not 2000 ms. */
+	for (i = 1; i < BRCMF_PS_NAP_KICK_TX_COUNT; i++)
+		brcmf_ps_nap_tx_kick(ctx->cfg);
 	KUNIT_EXPECT_FALSE(test, ctx->cfg->ps_nap.napping);
 	KUNIT_EXPECT_TRUE(test, ctx->cfg->ps_nap.kicked);
 	cancel_delayed_work_sync(&ctx->cfg->ps_nap.work);
