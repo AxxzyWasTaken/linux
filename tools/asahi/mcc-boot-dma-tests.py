@@ -425,9 +425,28 @@ static int apple_mcc_set_ways(struct apple_mcc *mcc, u32 ways)
 	last_set_ways = ways;
 	return 0;
 }
-static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { }
+static int t8103_slc_off_calls, t8103_slc_on_calls, t8103_lp_calls;
+static int apple_mcc_t8103_slc_off(struct apple_mcc *mcc)
+{
+	t8103_slc_off_calls++;
+	alloc_on = false;
+	mcc->s2idle_disabled = true;
+	return 0;
+}
+static int apple_mcc_t8103_slc_on(struct apple_mcc *mcc)
+{
+	t8103_slc_on_calls++;
+	alloc_on = true;
+	return 0;
+}
+static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { t8103_lp_calls++; }
+static unsigned int dcs_pg_restore_calls;
 static unsigned int apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { return 0; }
-static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc) { }
+static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc)
+{
+	dcs_pg_restore_calls++;
+	mcc->dcs_pg_active = false;
+}
 """
 PMAIN = r"""
 static struct device_node pmcc = { .phandle = 1, .boot = { 2 }, .nboot = 1 };
@@ -521,6 +540,32 @@ int main(void)
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
 	assert(!locked);
 
+	/* T8103 powers off SLC across s2idle and leaves deep sleep and freeze to sleep-t8103. */
+	probe();
+	t8103_slc_off_calls = t8103_slc_on_calls = t8103_lp_calls = 0;
+	m.dcs_lp = apple_mcc_t8103_hw.dcs_lp;
+	m.s2idle_slc_off = apple_mcc_t8103_hw.s2idle_slc_off;
+	assert(m.dcs_lp && m.s2idle_slc_off);
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.s2idle_disabled &&
+	       t8103_slc_off_calls == 1);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_on_calls == 1 && t8103_lp_calls == 1);
+	suspend_via_fw = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_off_calls == 1);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_on_calls == 1 && t8103_lp_calls == 2);
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_ON;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_off_calls == 1);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && !m.s2idle_disabled &&
+	       t8103_slc_on_calls == 1 && t8103_lp_calls == 2);
+	assert(!locked);
+
 	/* Non-retained controller keeps SLC allocation on across s2idle. */
 	probe();
 	m.retained = apple_mcc_t8140_hw.retained;
@@ -565,9 +610,12 @@ int main(void)
 		assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled);
 		assert(set_ways_calls == 2 && last_set_ways == 16);
 
-		/* A flush timeout during boot-DMA detach still turns allocation off for good. */
+		/* A flush timeout during boot-DMA detach still turns allocation off for good; T6041 skips DCS_CTL restore and clears dcs_pg_active. */
 		assert(apple_mcc_boot_scanout_reserve(&pdcp) == 0);
 		probe();
+		m.dcs_pg_pmgr = apple_mcc_t6041_hw.dcs_pg_pmgr;
+		m.dcs_pg_active = true;
+		dcs_pg_restore_calls = 0;
 		m.nr_planes = 2;
 		m.planes[0] = plane_regs[0];
 		m.planes[1] = plane_regs[1];
@@ -576,10 +624,20 @@ int main(void)
 		quiesce_ret = -ETIMEDOUT;
 		detach(&pdcp);
 		assert(!m.enabled && !alloc_on && list_empty(&m.boot_dma.link));
+		assert(dcs_pg_restore_calls == 0 && !m.dcs_pg_active);
 		assert(plane_regs[0][MCC_ALLOC_DISABLE / 4] == 1 && plane_regs[1][MCC_ALLOC_DISABLE / 4] == 1);
 		quiesce_ret = 0;
 		assert(apple_mcc_suspend_noirq(&pdev) == 0 && !m.sleep_disabled);
 		assert(apple_mcc_resume_noirq(&pdev) == 0 && !alloc_on && !m.enabled);
+
+		/* Non-PMGR teardown still calls apple_mcc_dcs_pg_restore(). */
+		assert(apple_mcc_boot_scanout_reserve(&pdcp) == 0);
+		probe();
+		m.dcs_pg_pmgr = false;
+		m.dcs_pg_active = true;
+		dcs_pg_restore_calls = 0;
+		detach(&pdcp);
+		assert(dcs_pg_restore_calls == 1 && !m.dcs_pg_active);
 	}
 	assert(!locked);
 	return 0;

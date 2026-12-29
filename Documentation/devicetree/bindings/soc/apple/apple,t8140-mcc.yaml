@@ -48,6 +48,55 @@ properties:
     items:
       maxItems: 1
 
+patternProperties:
+  "^dcs-ctl@[0-9a-f]+$":
+    type: object
+    additionalProperties: false
+    description:
+      Optional T6041 per-channel DCS_CTL register windows paired with
+      PMGR power-state domains. Named dcs-ctl rather than dcs so older
+      kernels (which reject an unexpected dcs child on T6041) ignore it
+      and keep probing the cache apertures.
+    properties:
+      reg:
+        minItems: 1
+        maxItems: 32
+        description:
+          Per-channel DCS_CTL control register words for DRAM channels.
+
+      reg-names:
+        minItems: 1
+        maxItems: 32
+        items:
+          pattern: '^dcs([0-9]|[12][0-9]|3[01])$'
+
+      apple,dcs-domains:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        minItems: 1
+        maxItems: 32
+        items:
+          maxItems: 1
+        description:
+          Per-channel DCS PMGR power-state nodes paired one-to-one with
+          reg entries on SoCs whose channels can be fused off per SKU or
+          dynamically gated (such as T6041).
+
+      apple,amcc-domains:
+        $ref: /schemas/types.yaml#/definitions/phandle-array
+        minItems: 1
+        maxItems: 32
+        items:
+          maxItems: 1
+        description:
+          Per-channel AMCC PMGR power-state nodes paired one-to-one with
+          reg entries on SoCs whose AMCC slices can be fused off per SKU
+          or dynamically gated (such as T6041).
+
+    required:
+      - reg
+      - apple,dcs-domains
+      - apple,amcc-domains
+
 allOf:
   - if:
       properties:
@@ -151,53 +200,7 @@ allOf:
           required:
             - reg
 
-        "^dcs-ctl@[0-9a-f]+$":
-          type: object
-          additionalProperties: false
-          description:
-            Optional T6041 per-channel DCS_CTL register windows paired with
-            PMGR power-state domains. Named dcs-ctl rather than dcs so older
-            kernels (which reject an unexpected dcs child on T6041) ignore it
-            and keep probing the cache apertures.
-          properties:
-            reg:
-              minItems: 1
-              maxItems: 32
-              description:
-                Per-channel DCS_CTL control register words for DRAM channels.
-
-            reg-names:
-              minItems: 1
-              maxItems: 32
-              items:
-                pattern: '^dcs([0-9]|[12][0-9]|3[01])$'
-
-            apple,dcs-domains:
-              $ref: /schemas/types.yaml#/definitions/phandle-array
-              minItems: 1
-              maxItems: 32
-              items:
-                maxItems: 1
-              description:
-                Per-channel DCS PMGR power-state nodes paired one-to-one with
-                reg entries on SoCs whose channels can be fused off per SKU or
-                dynamically gated (such as T6041).
-
-            apple,amcc-domains:
-              $ref: /schemas/types.yaml#/definitions/phandle-array
-              minItems: 1
-              maxItems: 32
-              items:
-                maxItems: 1
-              description:
-                Per-channel AMCC PMGR power-state nodes paired one-to-one with
-                reg entries on SoCs whose AMCC slices can be fused off per SKU
-                or dynamically gated (such as T6041).
-
-          required:
-            - reg
-            - apple,dcs-domains
-            - apple,amcc-domains
+        "^dcs-ctl@[0-9a-f]+$": true
 
       required:
         - compatible
