@@ -13152,11 +13152,43 @@ static bool dcp_island_dev_busy(struct device *dev)
 	return !device_is_bound(dev) || !pm_runtime_status_suspended(dev);
 }
 
+static bool dcp_pd_shares_domain(struct device_node *sio_pd,
+				 struct device_node *dart_pd)
+{
+	struct of_phandle_args args;
+	int count, i;
+
+	if (!sio_pd || !dart_pd)
+		return false;
+	if (sio_pd == dart_pd)
+		return true;
+
+	/*
+	 * Newer Apple SoCs place SIO in a child domain (ps_sio_cpu) whose
+	 * parent domain (ps_sio) powers the SIO DART.
+	 */
+	count = of_count_phandle_with_args(sio_pd, "power-domains",
+					   "#power-domain-cells");
+	for (i = 0; i < count; i++) {
+		if (!of_parse_phandle_with_args(sio_pd, "power-domains",
+						"#power-domain-cells", i,
+						&args)) {
+			bool match = args.np == dart_pd;
+
+			of_node_put(args.np);
+			if (match)
+				return true;
+		}
+	}
+
+	return false;
+}
+
 /*
  * SIO also serves non-display clients and can stay active until system
- * sleep. When its DART shares the SIO power domain, neither loses power
- * with the display. Open audio channels still pin the DCP through
- * ext_idle_audio_users.
+ * sleep. When its DART shares the SIO power domain (directly or as a parent
+ * of SIO's power domain), neither loses power with the display. Open audio
+ * channels still pin the DCP through ext_idle_audio_users.
  */
 static bool dcp_audio_dma_on_sio(struct device_node *dma)
 {
@@ -13164,7 +13196,8 @@ static bool dcp_audio_dma_on_sio(struct device_node *dma)
 	struct device_node *sio_pd __free(device_node) = NULL;
 	struct device_node *dart_pd __free(device_node) = NULL;
 
-	if (!of_device_is_compatible(dma, "apple,sio"))
+	if (!of_device_is_compatible(dma, "apple,sio") &&
+	    !of_device_is_compatible(dma, "apple,t6041-sio"))
 		return false;
 
 	dart = of_parse_phandle(dma, "iommus", 0);
@@ -13174,7 +13207,7 @@ static bool dcp_audio_dma_on_sio(struct device_node *dma)
 
 	sio_pd = of_parse_phandle(dma, "power-domains", 0);
 	dart_pd = of_parse_phandle(dart, "power-domains", 0);
-	return sio_pd && sio_pd == dart_pd;
+	return dcp_pd_shares_domain(sio_pd, dart_pd);
 }
 
 /*
