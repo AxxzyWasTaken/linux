@@ -66,7 +66,7 @@ const ALS_INTERVAL_US: u32 = 200_000;
 const FIRST_SAMPLE_MS: i64 = 1_000;
 const FIRST_SAMPLE_POLL_MS: i64 = 20;
 /// How long reports stay on after the last direct read.
-const DIRECT_IDLE_MS: i64 = 5_000;
+const DIRECT_IDLE_MS: i64 = 1_500;
 const MAX_CHANNELS: usize = CT720_CHANS;
 
 const LUX_OFFSET_CT720: usize = 0x1d;
