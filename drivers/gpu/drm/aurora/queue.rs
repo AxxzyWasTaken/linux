@@ -1955,6 +1955,18 @@ enum Install {
 pub(crate) const fn sksm_render_slots(is_m5: bool) -> usize {
     if is_m5 { 64 } else { 36 }
 }
+const fn sksm_render_ta_notify(
+    is_m5: bool, render_pairs: usize, ordinal: u64, in_flight: usize, batch_renders: u16,
+    backlog: usize,
+) -> bool {
+    if is_m5 {
+        true
+    } else {
+        cmd::ta_notify_for_depth(
+            ordinal, in_flight, batch_renders, backlog, render_depth(false, render_pairs),
+        )
+    }
+}
 pub(crate) const SKSM_RENDER_SLOTS_MAX: usize = sksm_render_slots(true);
 const SKSM_RENDER_REC_SLOTS: usize = 64;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
@@ -12246,12 +12258,9 @@ impl Queue {
                 num_clusters,
                 fragment_busy,
                 fs_aux_control,
-                ta_notify: if is_m5 { true } else {
-                    cmd::ta_notify_for_depth(
-                        ordinal, rend_in_flight, batch_renders, render_backlog,
-                        sksm_render_slots(false),
-                    )
-                },
+                ta_notify: sksm_render_ta_notify(
+                    is_m5, q.render_pairs, ordinal, rend_in_flight, batch_renders, render_backlog,
+                ),
                 work_state_word: wn_word,
                 ta_ids,
                 fs_ids,
@@ -19828,6 +19837,21 @@ mod sksm_base_mem_tests {
             seen_sib[idx] = true;
         }
         assert!(seen_sib.iter().all(|&s| s));
+
+        // Dual-pair HAL200 (`render_pairs == 2`) uses admission depth 32 (floor 16, backlog
+        // threshold > 32, window-full edge guard `31 + 1 >= 32` reachable), while single-pair
+        // G17P (`render_pairs == 1`) uses admission depth 36 (floor 18, edge guard `35 + 1 >= 36`).
+        assert!(!sksm_render_ta_notify(false, 2, 8, 16, 16, 0));
+        assert!(sksm_render_ta_notify(false, 2, 8, 16, 17, 0));
+        assert!(sksm_render_ta_notify(false, 2, 8, 30, 2, 3));
+        assert!(sksm_render_ta_notify(false, 2, 9, 31, 17, 0));
+
+        assert!(!sksm_render_ta_notify(false, 1, 8, 16, 17, 0));
+        assert!(!sksm_render_ta_notify(false, 1, 8, 18, 18, 0));
+        assert!(sksm_render_ta_notify(false, 1, 8, 18, 19, 0));
+        assert!(!sksm_render_ta_notify(false, 1, 9, 31, 19, 0));
+        assert!(sksm_render_ta_notify(false, 1, 9, 35, 19, 0));
+        assert!(sksm_render_ta_notify(true, 2, 9, 1, 1, 0));
     }
 
     #[test]
