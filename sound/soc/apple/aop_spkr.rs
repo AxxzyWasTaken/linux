@@ -74,7 +74,11 @@ use kernel::{
     new_mutex,
     prelude::*,
     soc::apple::aop::from_fourcc,
-    sync::{aref::ARef, new_spinlock_irq, Arc, Mutex, SpinLockIrq},
+    sync::{
+        aref::ARef,
+        barrier::{dma_mb, Read},
+        new_spinlock_irq, Arc, Mutex, SpinLockIrq,
+    },
     types::Opaque,
 };
 
@@ -1133,6 +1137,7 @@ impl SenseRing {
                 return Err(Error::from_errno(ret));
             }
             let prep = (*dma).device_prep_dma_cyclic.ok_or(ENOSYS)?;
+            let issue = (*dma).device_issue_pending.ok_or(ENOSYS)?;
             let desc = prep(
                 chan,
                 handle,
@@ -1155,12 +1160,10 @@ impl SenseRing {
             d.done = 0;
             // SAFETY: no preconditions.
             d.done_at = bindings::ktime_get();
-            if let Some(f) = (*dma).device_issue_pending {
-                // `admac_issue_pending` only takes `adchan->lock` (non-sleeping), keeping the
-                // `SenseRing::dma -> adchan->lock` order and ensuring readers never observe
-                // `active == true` before the transfer is issued.
-                f(chan);
-            }
+            // `admac_issue_pending` only takes `adchan->lock` (non-sleeping), keeping the
+            // `SenseRing::dma -> adchan->lock` order and ensuring readers never observe
+            // `active == true` before the transfer is issued.
+            issue(chan);
             d.active = true;
         }
         Ok(())
@@ -1267,7 +1270,7 @@ impl SenseRing {
             return DmaQuery::Error;
         };
         // The device wrote everything up to here before it reported the residue.
-        fence(Ordering::SeqCst);
+        dma_mb(Read);
         DmaQuery::Position(now, now_ns)
     }
 
@@ -1740,6 +1743,19 @@ unsafe fn sense_ring<'a>(
     ctx.service(stream.svc).ring.as_deref()
 }
 
+/// Hardware constraints for the sense capture front-end: `period_bytes_min` matches
+/// `SENSE_RING_PERIOD_BYTES` (512 frames) so with `periods_min = 2` every negotiated buffer has
+/// at least 1024 frames (full-period headroom above each 512-frame ring interrupt), preventing
+/// deterministic XRUNs for IRQ-driven capture clients.
+fn sense_hw() -> bindings::snd_pcm_hardware {
+    let mut hw = dmaengine_hw();
+    hw.info |= bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER;
+    hw.formats = SENSE_FORMATS;
+    hw.period_bytes_min = SENSE_RING_PERIOD_BYTES;
+    hw.periods_max = (PCM_BUFFER_MAX / SENSE_RING_PERIOD_BYTES) as u32;
+    hw
+}
+
 /// The sense front-end's buffer: plain memory the ring copies whole frames into.
 fn sense_open(substream: *mut bindings::snd_pcm_substream) -> i32 {
     // SAFETY: a live substream in its open.
@@ -1756,10 +1772,7 @@ fn sense_open(substream: *mut bindings::snd_pcm_substream) -> i32 {
                 return ret;
             }
         }
-        let mut hw = dmaengine_hw();
-        hw.info |= bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER;
-        hw.formats = SENSE_FORMATS;
-        (*(*substream).runtime).hw = hw;
+        (*(*substream).runtime).hw = sense_hw();
     }
     0
 }
@@ -2694,6 +2707,113 @@ mod tests {
         assert_eq!(SENSE_RING_BYTES % 16384, 0);
         assert_eq!(SENSE_RING_NS, 85_333_333);
         assert_eq!(SENSE_RING_PERIOD_NS, 10_666_667);
+    }
+
+    #[test]
+    fn sense_hw_guarantees_ring_period_headroom() {
+        let hw = sense_hw();
+        assert_eq!(hw.formats, SENSE_FORMATS);
+        assert_eq!(hw.period_bytes_min, SENSE_RING_PERIOD_BYTES);
+        assert!(hw.period_bytes_min <= hw.period_bytes_max);
+        assert!(hw.periods_min >= 2);
+        assert!(hw.periods_min <= hw.periods_max);
+        assert!(hw.periods_max as usize * hw.period_bytes_min <= hw.buffer_bytes_max);
+        assert_ne!(hw.info & bindings::SNDRV_PCM_INFO_BLOCK_TRANSFER, 0);
+        assert_eq!(hw.info & bindings::SNDRV_PCM_INFO_BATCH, 0);
+
+        let min_period_frames = hw.period_bytes_min / SENSE_FRAME_BYTES;
+        let min_buffer_frames = min_period_frames * hw.periods_min as usize;
+        assert_eq!(min_period_frames, 512);
+        assert!(min_buffer_frames >= 1024);
+        // Any negotiated period >= 512 with periods >= 2 can accumulate up to `period - 1`
+        // frames before period notification and still absorb a full 512-frame ring IRQ.
+        let boundary = 1usize << 20;
+        assert!(sense_fe_takes(
+            min_buffer_frames,
+            min_period_frames - 1,
+            0,
+            boundary,
+            0,
+            PERIOD_FRAMES as usize,
+        ));
+    }
+
+    #[test]
+    fn blocking_reader_without_pointer_polling_never_xruns() {
+        let ring_period = PERIOD_FRAMES as usize;
+
+        // Before tightening `sense_hw()`, a 2 x 256-frame (512-frame) buffer was legal and
+        // deterministically XRUNed on the very first 512-frame DMA callback (equality fails).
+        assert!(!sense_fe_takes(512, 0, 0, 512 * 16, 0, ring_period));
+
+        let hw = sense_hw();
+        let min_period = hw.period_bytes_min / SENSE_FRAME_BYTES;
+        let min_buffer = min_period * hw.periods_min as usize;
+
+        // Simulate a blocking reader (`poll` + `snd_pcm_readi` with zero intervening
+        // `pcm_pointer` polling) across both aligned starts and starts partway through a DMA
+        // period (including the worst-case 1-frame offset where callback #1 delivers 511 frames
+        // without crossing a 512-frame period), at the minimum legal config (2 x 512) and
+        // non-power-of-two configs (2 x 600, 2 x 768).
+        for (period, buffer) in [
+            (min_period, min_buffer),
+            (600usize, 1200usize),
+            (768usize, 1536usize),
+        ] {
+            // ALSA always sets `runtime->boundary` to a power-of-two multiple of `buffer_size`.
+            let boundary = buffer * 16;
+            for start_offset in [0usize, 1, 200, ring_period - 1] {
+                let mut done = start_offset * SENSE_FRAME_BYTES;
+                let mut ring_period_idx = 0usize;
+                let mut fe_pos = 0usize;
+                let mut notified = 0usize;
+                let mut hw_ptr = 0usize;
+                let mut hw_ptr_irq = 0usize;
+                let mut appl_ptr = 0usize;
+                let mut wakeups = 0usize;
+
+                // 64 DMA callbacks (32768 frames) wrap both the sense ring and `boundary`.
+                for _ in 0..64usize {
+                    ring_period_idx =
+                        (ring_period_idx + 1) % (SENSE_RING_BYTES / SENSE_RING_PERIOD_BYTES);
+                    let now = ring_period_idx * SENSE_RING_PERIOD_BYTES;
+                    let bytes = sense_ring_delta(done, now);
+                    done = now;
+                    let incoming = bytes / SENSE_FRAME_BYTES;
+                    assert!(incoming > 0 && incoming <= ring_period);
+
+                    let pending = (fe_pos % buffer + buffer - hw_ptr % buffer) % buffer;
+                    assert!(sense_fe_takes(
+                        buffer, hw_ptr, appl_ptr, boundary, pending, incoming,
+                    ));
+                    fe_pos += incoming;
+                    let new_pending = pending + incoming;
+                    if let Some(completed) = sense_should_notify_period(
+                        fe_pos,
+                        period,
+                        notified,
+                        hw_ptr,
+                        hw_ptr_irq,
+                        boundary,
+                        new_pending,
+                    ) {
+                        notified = completed;
+                        // `snd_pcm_period_elapsed_under_stream_lock` syncs `hw_ptr`, advances
+                        // `hw_ptr_interrupt` by whole periods (as in `pcm_lib.c`), and wakes the
+                        // blocking reader, which consumes whole periods available.
+                        hw_ptr = (hw_ptr + new_pending) % boundary;
+                        let mut irq_delta = (hw_ptr + boundary - hw_ptr_irq) % boundary;
+                        irq_delta -= irq_delta % period;
+                        hw_ptr_irq = (hw_ptr_irq + irq_delta) % boundary;
+                        while sense_fe_unread(hw_ptr, appl_ptr, boundary).unwrap() >= period {
+                            appl_ptr = (appl_ptr + period) % boundary;
+                        }
+                        wakeups += 1;
+                    }
+                }
+                assert!(wakeups >= 40);
+            }
+        }
     }
 
     #[test]
