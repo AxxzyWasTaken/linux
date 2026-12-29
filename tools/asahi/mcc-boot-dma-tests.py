@@ -370,7 +370,7 @@ if '--resume-after-detach' in sys.argv:
 MPRE = r"""
 #define __iomem
 #define MCC_MAX_PLANES 64
-#define MCC_MAX_DCS_CH 8
+#define MCC_MAX_DCS_CH 32
 #define MCC_ALLOC_DISABLE 0x82c
 #define MCC_CACHE_WAYS 0x2800
 #define MCC_CACHE_FLUSH 0x2844
@@ -426,7 +426,7 @@ static int apple_mcc_set_ways(struct apple_mcc *mcc, u32 ways)
 	return 0;
 }
 static void apple_mcc_t8103_enable_lp(struct apple_mcc *mcc, bool save) { }
-static void apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { }
+static unsigned int apple_mcc_dcs_pg_enable(struct apple_mcc *mcc, bool save) { return 0; }
 static void apple_mcc_dcs_pg_restore(struct apple_mcc *mcc) { }
 """
 PMAIN = r"""
@@ -531,12 +531,15 @@ int main(void)
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
 	assert(!locked);
 
-	/* Flush timeout refuses sleep without powering off ways; all planes checked on wake. */
+	/* T6041 hw flags isolated from T8142/T8152; flush timeout refuses sleep without powering off ways; all planes checked on wake. */
+	assert(apple_mcc_t6041_hw.ways_off && apple_mcc_t6041_hw.dcs_pg && apple_mcc_t6041_hw.dcs_pg_pmgr);
+	assert(apple_mcc_ways_off_hw.ways_off && !apple_mcc_ways_off_hw.dcs_pg && !apple_mcc_ways_off_hw.dcs_pg_pmgr);
 	{
 		static u32 plane_regs[2][0x3000 / 4];
 
 		probe();
-		m.ways_off = apple_mcc_ways_off_hw.ways_off;
+		m.ways_off = apple_mcc_t6041_hw.ways_off;
+		m.dcs_pg_pmgr = apple_mcc_t6041_hw.dcs_pg_pmgr;
 		m.ways = 16;
 		m.nr_planes = 2;
 		m.planes[0] = plane_regs[0];
