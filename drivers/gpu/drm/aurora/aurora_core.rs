@@ -16532,12 +16532,14 @@ mod tests {
         eqs!(s_ooo_start.on_drain(T0 + 140_000_000) => None);
         eqs!(s_ooo_start.on_service(T0 + WIN, false) => Some(A::Set(14)));
 
-        // Multi-client disjoint QID-order out-of-order retirement (QID 1 newer before QID 2 older),
-        // exact overlap (must not double-count), and end <= start edge cases.
+        // Disjoint QID-order out-of-order retirement (QID 1 newer [2.0, 2.2] ms before disjoint
+        // QID 2 older [1.0, 1.2] ms) leaves an uncovered gap and must flag unmeasured_pass so
+        // CLPC falls back to wall time; subsequent exact overlap and end <= start edge cases
+        // stay measured and do not double-count.
         let det_qid = ok!(fw::FeedDetector::new_boxed(HZ));
         det_qid.note_pass(1, 2000 * US_TICKS, 2200 * US_TICKS, T0, true); // +200 us
-        det_qid.note_pass(2, 1000 * US_TICKS, 1200 * US_TICKS, T0 + 1, true); // +200 us
-        eqs!(det_qid.take_clpc_exec() => (400_000, false));
+        det_qid.note_pass(2, 1000 * US_TICKS, 1200 * US_TICKS, T0 + 1, true); // disjoint -> unm
+        eqs!(det_qid.take_clpc_exec() => (200_000, true));
         det_qid.note_pass(1, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 2, true); // +200 us
         det_qid.note_pass(2, 3000 * US_TICKS, 3200 * US_TICKS, T0 + 3, true); // exact overlap
         det_qid.note_pass(1, 4000 * US_TICKS, 4000 * US_TICKS, T0 + 4, true); // end == start
