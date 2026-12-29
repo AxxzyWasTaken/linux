@@ -60,6 +60,8 @@
 #define AURORA_CLPC_SAT_PERMILLE 850U
 #define AURORA_CLPC_OPP01_ENTER_DUTY_PERMILLE 110U
 #define AURORA_CLPC_OPP01_STAY_DUTY_PERMILLE 120U
+#define AURORA_CLPC_OPP01_NOFEED_ENTER_DUTY_PERMILLE 220U
+#define AURORA_CLPC_OPP01_NOFEED_STAY_DUTY_PERMILLE 240U
 #define AURORA_CLPC_OPP01_ENTER_RUN_US 3500U
 #define AURORA_CLPC_OPP01_STAY_RUN_US 4000U
 #define AURORA_CLPC_DOWN_DEADBAND_PCT 8U
@@ -849,12 +851,21 @@ static void aurora_clpc_step_continuous_locked(struct aurora_clpc_ctx *ctx,
 
 	pred_duty_0 = DIV_ROUND_UP_ULL((u64)clamped_exec * eff_win, eff0);
 	pred_run_0 = DIV_ROUND_UP_ULL((u64)max_run_us * eff_win, eff0);
-	if (cur_idx == 0)
-		opp01_ok = pred_duty_0 < AURORA_CLPC_OPP01_STAY_DUTY_PERMILLE &&
+	if (cur_idx == 0) {
+		u32 stay_duty = READ_ONCE(clpc_feed_force_full) == 0 ?
+				AURORA_CLPC_OPP01_NOFEED_STAY_DUTY_PERMILLE :
+				AURORA_CLPC_OPP01_STAY_DUTY_PERMILLE;
+
+		opp01_ok = pred_duty_0 < stay_duty &&
 			   pred_run_0 < AURORA_CLPC_OPP01_STAY_RUN_US;
-	else
-		opp01_ok = pred_duty_0 < AURORA_CLPC_OPP01_ENTER_DUTY_PERMILLE &&
+	} else {
+		u32 enter_duty = READ_ONCE(clpc_feed_force_full) == 0 ?
+				 AURORA_CLPC_OPP01_NOFEED_ENTER_DUTY_PERMILLE :
+				 AURORA_CLPC_OPP01_ENTER_DUTY_PERMILLE;
+
+		opp01_ok = pred_duty_0 < enter_duty &&
 			   pred_run_0 < AURORA_CLPC_OPP01_ENTER_RUN_US;
+	}
 	min_idx = opp01_ok ? 0U : min(1U, cap_idx);
 
 	if (clamped_exec >= AURORA_CLPC_SAT_PERMILLE ||
@@ -1014,17 +1025,28 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	atomic_set(&ctx->active, 0);
 	smp_mb();
 	if (atomic64_read(&ctx->poke_seq) != seq || READ_ONCE(ctx->last_poke_jiffies) != last) {
-		u32 eff = ctx->demand_effort ?
-			  ctx->demand_target :
-			  aurora_clpc_cap_effort_locked(ctx, AURORA_CLPC_EFFORT_FULL);
+		u32 eff;
 
 		atomic_set(&ctx->active, 1);
 		WRITE_ONCE(ctx->gpu_busy, true);
 		if (!ctx->busy_start_ns)
 			ctx->busy_start_ns = ktime_get_ns();
 		hrtimer_try_to_cancel(&ctx->effort_timer);
-		hrtimer_try_to_cancel(&ctx->lift_timer);
-		ctx->window_effort = ctx->demand_effort ? AURORA_CLPC_EFFORT_FULL : eff;
+		if (ctx->demand_effort) {
+			hrtimer_try_to_cancel(&ctx->lift_timer);
+			eff = ctx->demand_target;
+			ctx->window_effort = AURORA_CLPC_EFFORT_FULL;
+		} else if (ctx->effort_table_len >= 2 && ctx->busy_valid &&
+			   !ctx->force_full && !aurora_clpc_is_perf_profile(ctx)) {
+			aurora_clpc_sync_lift_locked(ctx);
+			eff = aurora_clpc_effort_target_locked(ctx);
+			if (eff > ctx->window_effort)
+				ctx->window_effort = eff;
+		} else {
+			hrtimer_try_to_cancel(&ctx->lift_timer);
+			eff = aurora_clpc_cap_effort_locked(ctx, AURORA_CLPC_EFFORT_FULL);
+			ctx->window_effort = eff;
+		}
 		atomic_set(&ctx->effort_held, 1);
 		atomic_set(&ctx->effort_value, eff);
 		aurora_clpc_write_effort(ctx->effort_ptr, eff);
@@ -1043,7 +1065,21 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	atomic_set(&ctx->effort_value, 0);
 	WRITE_ONCE(ctx->gpu_busy, false);
 	ctx->busy_start_ns = 0;
-	aurora_clpc_reset_continuous_locked(ctx);
+	if (ctx->effort_table_len >= 2 && !ctx->demand_effort &&
+	    !aurora_clpc_is_perf_profile(ctx) && ctx->busy_valid &&
+	    ctx->effort_light && ctx->effort_idx <= 1) {
+		/*
+		 * Preserve light effort_idx across brief 50 ms inter-frame
+		 * gaps (24/30 fps video jitter) instead of slamming back to
+		 * 0x10000 FULL; a cold heavy burst still lifts in 5 ms via
+		 * lift_timer and true 100 ms idle still calls idle_reset().
+		 */
+		ctx->work_norm = 0;
+		ctx->down_hold = 0;
+		ctx->force_full_hold = false;
+	} else {
+		aurora_clpc_reset_continuous_locked(ctx);
+	}
 	WRITE_ONCE(ctx->force_full, false);
 	WRITE_ONCE(ctx->boost_busy, false);
 	ctx->busy_permille = 0;
@@ -3057,7 +3093,8 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	/*
 	 * 50 ms idle_fn releases CLPC active once, preserves busy_valid=true
 	 * at 0 permille (no 400 ms DCS 5 slam on the next desktop frame), and
-	 * resets effort_idx to top (FULL) so a cold burst starts at 0x10000.
+	 * preserves light effort_idx (<= opp02) across 24/30 fps inter-frame
+	 * lulls while 100 ms idle_reset() resets effort_idx to FULL (0x10000).
 	 */
 	clears_before = atomic_read(&ctx->kunit_clear_busy_calls);
 	inactive_before = atomic_read(&ctx->kunit_inactive_calls);
@@ -3072,16 +3109,16 @@ static void aurora_clpc_idle_reset_and_boost_separation_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ctx->busy_valid);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->kunit_clpc_busy_valid));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 0U);
-	KUNIT_EXPECT_EQ(test, ctx->effort_idx, ctx->effort_table_len - 1);
+	KUNIT_EXPECT_EQ(test, ctx->effort_idx, 1U);
 
-	/* Cold burst after 50 ms idle wakes at full 0x10000 + DCS 0 (0 permille). */
+	/* Next video/desktop frame after 50 ms lull resumes at light opp02 + DCS 0. */
 	aurora_clpc_kunit_poke(ctx);
-	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort),
-			AURORA_CLPC_EFFORT_FULL);
+	KUNIT_EXPECT_EQ(test, aurora_clpc_read_effort(effort), opp02);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(ctx->kunit_clpc_busy_valid));
 	KUNIT_EXPECT_EQ(test, READ_ONCE(ctx->kunit_last_clpc_busy), 0U);
 	aurora_shim_clpc_drained(ctx, aurora_shim_clpc_poke_seq(ctx));
-	KUNIT_EXPECT_FALSE(test, hrtimer_active(&ctx->effort_timer));
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&ctx->effort_timer));
+	hrtimer_cancel(&ctx->effort_timer);
 
 	/*
 	 * ClpcBusyAction::IdleReset (100 ms idle or stale on_publish) also
